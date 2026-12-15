@@ -1,0 +1,10 @@
+[package]
+name = "remotet-proto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytes.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true

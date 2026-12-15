@@ -1,0 +1,17 @@
+[package]
+name = "remotet-mgr"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+mimalloc.workspace = true
+remotet-net = { path = "../remotet-net" }
+remotet-proto = { path = "../remotet-proto" }
+remotet-storage = { path = "../remotet-storage" }
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zune-jpeg.workspace = true

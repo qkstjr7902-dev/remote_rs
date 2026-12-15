@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/remotet-proto",
+    "crates/remotet-storage",
+    "crates/remotet-net",
+    "crates/remotet-mgr",
+    "crates/remotet-client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+bytes = "1.7"
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.29"
+jpeg-encoder = "0.6"
+mimalloc = { version = "0.1", default-features = false }
+postcard = { version = "1.0", features = ["use-std"] }
+rand = "0.8"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "1.0"
+tokio = { version = "1.40", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "0.7", features = ["rt", "codec"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zune-jpeg = "0.4"
