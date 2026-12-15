@@ -123,7 +123,16 @@ fn load_config() -> (ClientConfig, Option<String>, bool) {
 async fn main() {
     sysinfo::lower_process_priority();
     tracing_subscriber::fmt().with_env_filter("info").init();
-    let (mut cfg, mut pair_code, force_setup) = load_config();
+    let (mut cfg, mut pair_code, mut force_setup) = load_config();
+
+    let _instance_guard = match setup_gui::acquire_single_instance_or_prompt() {
+        Ok(guard) => Some(guard),
+        Err(true) => {
+            force_setup = true;
+            None
+        }
+        Err(false) => return,
+    };
 
     if force_setup || (pair_code.is_none() && cfg.encrypted_token_hex.is_none()) {
         if let Some(res) =
@@ -143,7 +152,7 @@ async fn main() {
             } else {
                 info!("Windows auto-start set to {}", res.enable_autostart);
             }
-        } else if cfg.encrypted_token_hex.is_none() {
+        } else if cfg.encrypted_token_hex.is_none() || force_setup {
             info!("Pairing cancelled by user; exiting.");
             return;
         }
@@ -159,11 +168,20 @@ async fn main() {
     let mut backoff_secs = 1u64;
     loop {
         if pair_code.is_none() && cfg.encrypted_token_hex.is_none() {
-            warn!(
-                "Not paired yet. Run with `--pair <6-digit-code>` issued by RemoteT Manager (e.g. --pair 482-917)."
-            );
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            continue;
+            if let Some(res) = setup_gui::show_pairing_dialog(
+                &cfg.manager_addr,
+                &cfg.display_name,
+                &cfg.group_name,
+            ) {
+                cfg.manager_addr = res.manager_addr;
+                if !res.display_name.is_empty() {
+                    cfg.display_name = res.display_name;
+                }
+                pair_code = Some(res.pairing_code);
+                save_config(&cfg);
+            } else {
+                return;
+            }
         }
         match run_session(&mut cfg, &mut pair_code).await {
             Ok(()) => {
@@ -172,6 +190,14 @@ async fn main() {
             }
             Err(e) => {
                 warn!("Connection error: {e}; retrying in {backoff_secs}s");
+                // If manager rejected stale/unregistered token or expired code, reopen pairing GUI.
+                if e.contains("authentication rejected") {
+                    cfg.encrypted_token_hex = None;
+                    pair_code = None;
+                    save_config(&cfg);
+                    backoff_secs = 1;
+                    continue;
+                }
             }
         }
         // Exponential backoff + randomized jitter (prevents 30-PC thundering herd on manager restart).

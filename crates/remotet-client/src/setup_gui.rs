@@ -48,6 +48,37 @@ pub fn show_pairing_dialog(
     win32_dlg::run_dialog(default_addr, default_name, default_group)
 }
 
+/// Checks if another `remotet-client.exe` is already running via a Windows named mutex.
+/// Returns `Ok(guard)` if this is the first instance, or `Err(user_wants_reconfigure)` if already running.
+#[cfg(windows)]
+pub fn acquire_single_instance_or_prompt() -> Result<SingleInstanceGuard, bool> {
+    win32_dlg::acquire_or_prompt()
+}
+
+#[cfg(not(windows))]
+pub fn acquire_single_instance_or_prompt() -> Result<SingleInstanceGuard, bool> {
+    Ok(SingleInstanceGuard { _handle: 0 })
+}
+
+pub struct SingleInstanceGuard {
+    _handle: isize,
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(h: isize) -> i32;
+        }
+        if self._handle != 0 {
+            unsafe {
+                CloseHandle(self._handle);
+            }
+        }
+    }
+}
+
 #[cfg(not(windows))]
 pub fn show_pairing_dialog(
     _default_addr: &str,
@@ -124,6 +155,12 @@ mod win32_dlg {
 
     #[link(name = "user32")]
     extern "system" {
+        fn MessageBoxW(
+            hWnd: isize,
+            lpText: *const u16,
+            lpCaption: *const u16,
+            uType: u32,
+        ) -> i32;
         fn RegisterClassW(lpWndClass: *const WNDCLASSW) -> u16;
         fn CreateWindowExW(
             dwExStyle: u32,
@@ -159,6 +196,35 @@ mod win32_dlg {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
+        fn CreateMutexW(
+            lpMutexAttributes: *mut std::ffi::c_void,
+            bInitialOwner: i32,
+            lpName: *const u16,
+        ) -> isize;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h: isize) -> i32;
+    }
+
+    pub fn acquire_or_prompt() -> Result<super::SingleInstanceGuard, bool> {
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        const MB_YESNO: u32 = 0x0000_0004;
+        const MB_ICONINFORMATION: u32 = 0x0000_0040;
+        const IDYES: i32 = 6;
+
+        let name = to_wide("Local\\RemoteTClientSingleton");
+        unsafe {
+            let handle = CreateMutexW(ptr::null_mut(), 0, name.as_ptr());
+            if handle != 0 && GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                let msg = to_wide(
+                    "RemoteT 클라이언트가 이미 백그라운드에서 실행 중입니다.\n\n페어링 설정 창을 다시 열까요?",
+                );
+                let cap = to_wide("RemoteT 클라이언트");
+                let ans = MessageBoxW(0, msg.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONINFORMATION);
+                return Err(ans == IDYES);
+            }
+            Ok(super::SingleInstanceGuard { _handle: handle })
+        }
     }
 
     thread_local! {
