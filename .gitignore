@@ -3,6 +3,7 @@
 config/tls_key.pem
 config/tls_cert.pem
 config/manager_config.json
+config/paired_devices.json
 config/backups/
 client_config.json
 *.log

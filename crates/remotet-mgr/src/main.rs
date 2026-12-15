@@ -2,9 +2,14 @@ mod mem;
 
 use eframe::egui;
 use mimalloc::MiMalloc;
-use remotet_net::{run_manager_server, spawn_mock_client_fleet, SessionRegistry};
+use remotet_net::{
+    generate_device_token, run_manager_server, spawn_mock_client_fleet, ManagerAuthContext,
+    PairingManager, SessionRegistry,
+};
 use remotet_proto::{GroupAction, InputEvent, PixelFormat, StreamMode};
-use remotet_storage::{ConfigStore, LogRingBuffer, ManagerConfig, DEFAULT_LOG_RING_CAPACITY};
+use remotet_storage::{
+    ConfigStore, DeviceRegistryStore, LogRingBuffer, ManagerConfig, DEFAULT_LOG_RING_CAPACITY,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -26,6 +31,11 @@ struct TextureSlot {
 struct RemoteTMgrApp {
     rt: Arc<Runtime>,
     registry: SessionRegistry,
+    devices: DeviceRegistryStore,
+    pairing: PairingManager,
+    internal_sim_token: String,
+    cert_fp: String,
+    show_pairing_window: bool,
     server_cancel: CancellationToken,
     sim_cancel: Option<CancellationToken>,
 
@@ -75,6 +85,17 @@ impl RemoteTMgrApp {
             .expect("TLS certificate initialization failed");
         logs.push(format!("TLS 1.3 활성 | 지문: {}...", &cert_fp[..16]));
 
+        let devices = DeviceRegistryStore::load_or_create(&config_dir);
+        let pairing = PairingManager::new();
+        let internal_sim_token = generate_device_token();
+        let auth_ctx = ManagerAuthContext {
+            tls_acceptor,
+            cert_sha256: cert_fp.clone(),
+            devices: devices.clone(),
+            pairing: pairing.clone(),
+            internal_sim_token: Some(internal_sim_token.clone()),
+        };
+
         let registry = SessionRegistry::new(Some(event_tx));
         let server_cancel = CancellationToken::new();
 
@@ -86,13 +107,11 @@ impl RemoteTMgrApp {
 
         {
             let addr = config.listen_addr.clone();
-            let token = config.auth_token.clone();
             let reg = registry.clone();
             let cancel = server_cancel.clone();
             rt.spawn(async move {
                 if let Err(e) =
-                    run_manager_server(addr, token, tls_acceptor, initial_mode, reg.clone(), cancel)
-                        .await
+                    run_manager_server(addr, auth_ctx, initial_mode, reg.clone(), cancel).await
                 {
                     reg.emit_event(format!("서버 오류: {e}"));
                 }
@@ -102,6 +121,11 @@ impl RemoteTMgrApp {
         Self {
             rt,
             registry,
+            devices,
+            pairing,
+            internal_sim_token,
+            cert_fp,
+            show_pairing_window: false,
             server_cancel,
             sim_cancel: None,
             config_store,
@@ -212,7 +236,7 @@ impl RemoteTMgrApp {
         } else {
             let cancel = self.server_cancel.child_token();
             let target = self.config.listen_addr.replace("0.0.0.0", "127.0.0.1");
-            let token = self.config.auth_token.clone();
+            let token = self.internal_sim_token.clone();
             self.rt.spawn({
                 let cancel = cancel.clone();
                 async move {
@@ -285,6 +309,14 @@ impl eframe::App for RemoteTMgrApp {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("RemoteT Rust Manager");
                 ui.separator();
+
+                if ui.button("🔑 새 PC 페어링").clicked() {
+                    if self.pairing.current_code().is_none() {
+                        let code = self.pairing.issue_code(Duration::from_secs(600));
+                        self.logs.push(format!("페어링 코드 발급: {code} (10분 유효)"));
+                    }
+                    self.show_pairing_window = true;
+                }
 
                 let sim_label = if self.sim_cancel.is_some() {
                     "시뮬레이터 중지"
@@ -454,6 +486,50 @@ impl eframe::App for RemoteTMgrApp {
                         self.selected_sessions.len()
                     ));
                 }
+
+                ui.separator();
+                let paired = self.devices.list_devices();
+                ui.heading(format!("등록된 PC ({})", paired.len()));
+                egui::ScrollArea::vertical()
+                    .id_salt("paired_devices_scroll")
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for dev in paired {
+                            ui.horizontal(|ui| {
+                                let status = if dev.revoked { "🚫" } else { "✅" };
+                                ui.label(format!("{status} {}", dev.display_name));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("삭제").clicked() {
+                                            self.devices.remove_device(&dev.device_id);
+                                            self.registry.disconnect_device(&dev.device_id);
+                                            self.logs
+                                                .push(format!("기기 삭제: {}", dev.display_name));
+                                        }
+                                        let btn = if dev.revoked { "허용" } else { "차단" };
+                                        if ui.small_button(btn).clicked() {
+                                            let next = !dev.revoked;
+                                            self.devices.set_revoked(&dev.device_id, next);
+                                            if next {
+                                                let dropped =
+                                                    self.registry.disconnect_device(&dev.device_id);
+                                                self.logs.push(format!(
+                                                    "기기 차단: {} (활성 세션 {}건 종료)",
+                                                    dev.display_name, dropped
+                                                ));
+                                            } else {
+                                                self.logs.push(format!(
+                                                    "기기 차단 해제: {}",
+                                                    dev.display_name
+                                                ));
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    });
             });
 
         // Central panel: GPU texture grid
@@ -554,6 +630,55 @@ impl eframe::App for RemoteTMgrApp {
 
         if let Some(id) = to_open {
             self.open_1to1(id);
+        }
+
+        if self.show_pairing_window {
+            let mut open = self.show_pairing_window;
+            egui::Window::new("🔑 새 PC 페어링 (1회 코드)")
+                .open(&mut open)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    if let Some((code, rem_secs)) = self.pairing.current_code() {
+                        ui.label("클라이언트 최초 실행 시 아래 6자리 코드를 입력하세요:");
+                        ui.add_space(6.0);
+                        ui.heading(
+                            egui::RichText::new(&code)
+                                .size(28.0)
+                                .strong()
+                                .color(egui::Color32::from_rgb(100, 210, 255)),
+                        );
+                        ui.label(format!("남은 시간: {:02}:{:02}", rem_secs / 60, rem_secs % 60));
+                        ui.add_space(6.0);
+                        let cmd = format!(
+                            "remotet-client.exe --manager {} --pair {}",
+                            self.config.listen_addr.replace("0.0.0.0", "<매니저IP>"),
+                            code
+                        );
+                        ui.monospace(&cmd);
+                        ui.horizontal(|ui| {
+                            if ui.button("명령어 복사").clicked() {
+                                ui.output_mut(|o| o.copied_text = cmd.clone());
+                            }
+                            if ui.button("코드 재발급").clicked() {
+                                let next = self.pairing.issue_code(Duration::from_secs(600));
+                                self.logs.push(format!("페어링 코드 재발급: {next}"));
+                            }
+                            if ui.button("코드 폐기").clicked() {
+                                self.pairing.revoke_code();
+                                self.logs.push("페어링 코드 폐기됨");
+                            }
+                        });
+                    } else {
+                        ui.label("활성화된 페어링 코드가 없습니다.");
+                        if ui.button("새 코드 발급 (10분 유효)").clicked() {
+                            let code = self.pairing.issue_code(Duration::from_secs(600));
+                            self.logs.push(format!("페어링 코드 발급: {code} (10분 유효)"));
+                        }
+                    }
+                    ui.separator();
+                    ui.small(format!("서버 TLS 지문: {}...", &self.cert_fp[..24]));
+                });
+            self.show_pairing_window = open;
         }
 
         // Independent 1:1 Control Viewports (multi-window)

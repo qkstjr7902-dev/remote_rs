@@ -9,6 +9,7 @@ jpeg-encoder.workspace = true
 mimalloc.workspace = true
 remotet-net = { path = "../remotet-net" }
 remotet-proto = { path = "../remotet-proto" }
+remotet-storage = { path = "../remotet-storage" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

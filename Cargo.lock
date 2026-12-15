@@ -2266,6 +2266,7 @@ dependencies = [
  "mimalloc",
  "remotet-net",
  "remotet-proto",
+ "remotet-storage",
  "serde",
  "serde_json",
  "tokio",
@@ -2298,6 +2299,7 @@ dependencies = [
  "rand",
  "rcgen",
  "remotet-proto",
+ "remotet-storage",
  "rustls",
  "rustls-pemfile",
  "sha2",
@@ -2324,6 +2326,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 1.0.69",
 ]
 

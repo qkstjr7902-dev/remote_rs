@@ -1,7 +1,11 @@
+pub mod dpapi;
+
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -185,6 +189,164 @@ impl LogRingBuffer {
     pub fn clear(&mut self) {
         self.lines.clear();
     }
+}
+
+/// Record of a paired client device. Only the SHA-256 hash of its 256-bit token is stored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairedDevice {
+    pub device_id: String,
+    pub display_name: String,
+    pub group_name: String,
+    pub token_sha256: String,
+    pub paired_at_ms: u64,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PairedDeviceFile {
+    devices: BTreeMap<String, PairedDevice>,
+}
+
+/// Thread-safe persistent registry of paired client devices with per-device revocation.
+#[derive(Clone)]
+pub struct DeviceRegistryStore {
+    path: Arc<PathBuf>,
+    devices: Arc<RwLock<BTreeMap<String, PairedDevice>>>,
+}
+
+impl DeviceRegistryStore {
+    pub fn load_or_create(base_dir: impl AsRef<Path>) -> Self {
+        let path = base_dir.as_ref().join("paired_devices.json");
+        let devices = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PairedDeviceFile>(&s).ok())
+            .map(|f| f.devices)
+            .unwrap_or_default();
+        Self {
+            path: Arc::new(path),
+            devices: Arc::new(RwLock::new(devices)),
+        }
+    }
+
+    pub fn in_memory() -> Self {
+        Self {
+            path: Arc::new(PathBuf::new()),
+            devices: Arc::new(RwLock::new(BTreeMap::new())),
+        }
+    }
+
+    pub fn hash_token(token: &str) -> String {
+        let digest = Sha256::digest(token.as_bytes());
+        dpapi::bytes_to_hex(&digest)
+    }
+
+    pub fn register_device(
+        &self,
+        device_id: String,
+        display_name: String,
+        group_name: String,
+        raw_token: &str,
+    ) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let rec = PairedDevice {
+            device_id: device_id.clone(),
+            display_name,
+            group_name,
+            token_sha256: Self::hash_token(raw_token),
+            paired_at_ms: now,
+            revoked: false,
+        };
+        {
+            let mut map = self.devices.write().expect("devices lock");
+            map.insert(device_id, rec);
+        }
+        let _ = self.persist();
+    }
+
+    /// Constant-time check that `device_id` is paired, not revoked, and matches `raw_token`.
+    pub fn verify_token(&self, device_id: &str, raw_token: &str) -> Result<(), &'static str> {
+        let map = self.devices.read().expect("devices lock");
+        let Some(rec) = map.get(device_id) else {
+            return Err("device not paired");
+        };
+        if rec.revoked {
+            return Err("device revoked");
+        }
+        let actual = Self::hash_token(raw_token);
+        if constant_time_str_eq(&actual, &rec.token_sha256) {
+            Ok(())
+        } else {
+            Err("invalid device token")
+        }
+    }
+
+    pub fn set_revoked(&self, device_id: &str, revoked: bool) -> bool {
+        let changed = {
+            let mut map = self.devices.write().expect("devices lock");
+            if let Some(rec) = map.get_mut(device_id) {
+                rec.revoked = revoked;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let _ = self.persist();
+        }
+        changed
+    }
+
+    pub fn remove_device(&self, device_id: &str) -> bool {
+        let removed = {
+            let mut map = self.devices.write().expect("devices lock");
+            map.remove(device_id).is_some()
+        };
+        if removed {
+            let _ = self.persist();
+        }
+        removed
+    }
+
+    pub fn list_devices(&self) -> Vec<PairedDevice> {
+        self.devices
+            .read()
+            .expect("devices lock")
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    fn persist(&self) -> Result<(), StorageError> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let data = PairedDeviceFile {
+            devices: self.devices.read().expect("devices lock").clone(),
+        };
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_string_pretty(&data)?)?;
+        fs::rename(&tmp, self.path.as_ref())?;
+        Ok(())
+    }
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[cfg(test)]

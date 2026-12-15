@@ -60,6 +60,24 @@ pub enum StreamMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlMessage {
+    /// First-time device registration using a manager-issued 6-digit pairing code.
+    PairRequest {
+        protocol_version: u16,
+        pairing_code: String,
+        device_id: String,
+        display_name: String,
+        group_name: String,
+        os_info: String,
+        screen_width: u16,
+        screen_height: u16,
+    },
+    /// Manager issues a unique 256-bit device token + server TLS cert fingerprint for pinning.
+    PairOk {
+        device_token: String,
+        cert_sha256: String,
+        session_id: u64,
+        initial_mode: StreamMode,
+    },
     AuthHello {
         protocol_version: u16,
         auth_token: String,

@@ -24,8 +24,9 @@ static GLOBAL: MiMalloc = MiMalloc;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ClientConfig {
     manager_addr: String,
-    #[serde(default = "default_auth_token")]
-    auth_token: String,
+    /// Per-device 256-bit token encrypted locally with Windows DPAPI (hex).
+    #[serde(default)]
+    encrypted_token_hex: Option<String>,
     #[serde(default)]
     pinned_cert_sha256: Option<String>,
     device_id: String,
@@ -34,16 +35,12 @@ struct ClientConfig {
     allow_input: bool,
 }
 
-fn default_auth_token() -> String {
-    "remotet-local-secret-change-me".to_string()
-}
-
 impl Default for ClientConfig {
     fn default() -> Self {
         let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "WIN-PC".into());
         Self {
             manager_addr: "127.0.0.1:65333".into(),
-            auth_token: default_auth_token(),
+            encrypted_token_hex: None,
             pinned_cert_sha256: None,
             device_id: format!("rust-{host}"),
             display_name: host,
@@ -53,48 +50,66 @@ impl Default for ClientConfig {
     }
 }
 
-fn load_config() -> ClientConfig {
-    let cfg_path = PathBuf::from("client_config.json");
+fn config_path() -> PathBuf {
+    PathBuf::from("client_config.json")
+}
+
+fn save_config(cfg: &ClientConfig) {
+    if let Ok(text) = serde_json::to_string_pretty(cfg) {
+        let _ = fs::write(config_path(), text);
+    }
+}
+
+fn load_config() -> (ClientConfig, Option<String>) {
+    let cfg_path = config_path();
     let mut cfg = fs::read_to_string(&cfg_path)
         .ok()
         .and_then(|s| serde_json::from_str::<ClientConfig>(&s).ok())
         .unwrap_or_else(|| {
             let def = ClientConfig::default();
-            if let Ok(text) = serde_json::to_string_pretty(&def) {
-                let _ = fs::write(&cfg_path, text);
-            }
+            save_config(&def);
             def
         });
 
-    // Simple CLI overrides: --manager host:port --name PC01 --group "그룹 A" --token SECRET --cert-fp SHA256
+    // CLI overrides: --manager host:port --name PC01 --group "그룹 A" --pair 482-917 --cert-fp SHA256
     let args: Vec<String> = std::env::args().collect();
+    let mut pair_code: Option<String> = None;
     let mut i = 1;
     while i + 1 < args.len() {
         match args[i].as_str() {
             "--manager" => cfg.manager_addr = args[i + 1].clone(),
             "--name" => cfg.display_name = args[i + 1].clone(),
             "--group" => cfg.group_name = args[i + 1].clone(),
-            "--token" => cfg.auth_token = args[i + 1].clone(),
+            "--pair" => pair_code = Some(args[i + 1].clone()),
             "--cert-fp" => cfg.pinned_cert_sha256 = Some(args[i + 1].clone()),
             _ => {}
         }
         i += 2;
     }
-    cfg
+    (cfg, pair_code)
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     tracing_subscriber::fmt().with_env_filter("info").init();
-    let cfg = load_config();
+    let (mut cfg, mut pair_code) = load_config();
     info!(
-        "RemoteT Rust Client starting: name={}, manager={}",
-        cfg.display_name, cfg.manager_addr
+        "RemoteT Rust Client starting: name={}, manager={}, paired={}",
+        cfg.display_name,
+        cfg.manager_addr,
+        cfg.encrypted_token_hex.is_some()
     );
 
     let mut backoff_secs = 1u64;
     loop {
-        match run_session(&cfg).await {
+        if pair_code.is_none() && cfg.encrypted_token_hex.is_none() {
+            warn!(
+                "Not paired yet. Run with `--pair <6-digit-code>` issued by RemoteT Manager (e.g. --pair 482-917)."
+            );
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        }
+        match run_session(&mut cfg, &mut pair_code).await {
             Ok(()) => {
                 info!("Session ended cleanly; reconnecting...");
                 backoff_secs = 1;
@@ -108,7 +123,7 @@ async fn main() {
     }
 }
 
-async fn run_session(cfg: &ClientConfig) -> Result<(), String> {
+async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> Result<(), String> {
     let mut capturer = Win32ScreenCapturer::new()?;
     let (screen_w, screen_h) = capturer.screen_size();
 
@@ -117,7 +132,13 @@ async fn run_session(cfg: &ClientConfig) -> Result<(), String> {
         .map_err(|e| format!("connect failed: {e}"))?;
     let _ = tcp.set_nodelay(true);
 
-    let connector = remotet_net::tls::build_client_tls_connector(cfg.pinned_cert_sha256.clone());
+    let is_pairing = pair_code.is_some();
+    let pin = if is_pairing {
+        None
+    } else {
+        cfg.pinned_cert_sha256.clone()
+    };
+    let connector = remotet_net::tls::build_client_tls_connector(pin);
     let mut stream = connector
         .connect(remotet_net::tls::server_name_localhost(), tcp)
         .await
@@ -125,20 +146,37 @@ async fn run_session(cfg: &ClientConfig) -> Result<(), String> {
     info!("Connected to manager {} (TLS 1.3)", cfg.manager_addr);
 
     let mut out = BytesMut::with_capacity(256 * 1024);
-    encode_packet(
-        &Packet::Control(ControlMessage::AuthHello {
+    let handshake_msg = if let Some(code) = pair_code.as_ref() {
+        ControlMessage::PairRequest {
             protocol_version: PROTOCOL_VERSION,
-            auth_token: cfg.auth_token.clone(),
+            pairing_code: code.clone(),
             device_id: cfg.device_id.clone(),
             display_name: cfg.display_name.clone(),
             group_name: cfg.group_name.clone(),
             os_info: format!("Windows ({}x{})", screen_w, screen_h),
             screen_width: screen_w,
             screen_height: screen_h,
-        }),
-        &mut out,
-    )
-    .map_err(|e| e.to_string())?;
+        }
+    } else {
+        let enc_hex = cfg
+            .encrypted_token_hex
+            .as_deref()
+            .ok_or_else(|| "missing DPAPI device token".to_string())?;
+        let token = remotet_storage::dpapi::unprotect_from_hex(enc_hex)
+            .map_err(|e| format!("DPAPI decrypt failed: {e}"))?;
+        ControlMessage::AuthHello {
+            protocol_version: PROTOCOL_VERSION,
+            auth_token: token,
+            device_id: cfg.device_id.clone(),
+            display_name: cfg.display_name.clone(),
+            group_name: cfg.group_name.clone(),
+            os_info: format!("Windows ({}x{})", screen_w, screen_h),
+            screen_width: screen_w,
+            screen_height: screen_h,
+        }
+    };
+
+    encode_packet(&Packet::Control(handshake_msg), &mut out).map_err(|e| e.to_string())?;
     stream.write_all(&out).await.map_err(|e| e.to_string())?;
     out.clear();
 
@@ -166,6 +204,25 @@ async fn run_session(cfg: &ClientConfig) -> Result<(), String> {
                 }
                 while let Some(pkt) = try_decode_packet(&mut read_buf).map_err(|e| e.to_string())? {
                     match pkt {
+                        Packet::Control(ControlMessage::PairOk {
+                            device_token,
+                            cert_sha256,
+                            session_id,
+                            initial_mode,
+                        }) => {
+                            let enc = remotet_storage::dpapi::protect_to_hex(&device_token)
+                                .map_err(|e| format!("DPAPI protect failed: {e}"))?;
+                            cfg.encrypted_token_hex = Some(enc);
+                            cfg.pinned_cert_sha256 = Some(cert_sha256);
+                            save_config(cfg);
+                            *pair_code = None;
+                            info!(
+                                "Pairing succeeded (session #{session_id}); DPAPI token & TLS cert pinned to client_config.json"
+                            );
+                            mode = initial_mode;
+                            last_frame_hash = None;
+                            frame_tick = make_frame_interval(mode);
+                        }
                         Packet::Control(ControlMessage::AuthOk { session_id, initial_mode }) => {
                             info!("Authenticated as session #{session_id}, mode={initial_mode:?}");
                             mode = initial_mode;
