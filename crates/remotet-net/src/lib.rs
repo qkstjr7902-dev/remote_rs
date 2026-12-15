@@ -253,7 +253,25 @@ impl SessionRegistry {
         }
     }
 
-    /// Immediately disconnects every active session matching `device_id` (used on revocation).
+    /// Updates the live `group_name` of any active session matching `device_id` immediately.
+    pub fn set_device_group(&self, device_id: &str, new_group: &str) {
+        for handle in self.list_handles() {
+            let mut m = handle.meta.write().expect("session meta lock");
+            if m.device_id == device_id {
+                m.group_name = new_group.to_string();
+            }
+        }
+    }
+
+    /// Reassigns all active sessions in `old_group` to `fallback_group`.
+    pub fn reassign_session_group(&self, old_group: &str, fallback_group: &str) {
+        for handle in self.list_handles() {
+            let mut m = handle.meta.write().expect("session meta lock");
+            if m.group_name == old_group {
+                m.group_name = fallback_group.to_string();
+            }
+        }
+    }
     pub fn disconnect_device(&self, device_id: &str) -> usize {
         let to_drop: Vec<u64> = self
             .sessions
@@ -767,10 +785,16 @@ async fn handle_client_connection(
                     )));
                 }
             }
+            // Prefer manager-assigned group from paired_devices.json over client's default.
+            let effective_group = auth
+                .devices
+                .get_device(&device_id)
+                .map(|d| d.group_name)
+                .unwrap_or(group_name);
             (
                 device_id,
                 display_name,
-                group_name,
+                effective_group,
                 os_info,
                 screen_width,
                 screen_height,

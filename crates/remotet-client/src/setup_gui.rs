@@ -88,7 +88,6 @@ mod win32_dlg {
     const ID_ADDR: isize = 101;
     const ID_CODE: isize = 102;
     const ID_NAME: isize = 103;
-    const ID_GROUP: isize = 104;
     const ID_AUTO: isize = 105;
     const ID_OK: isize = 1;
     const ID_CANCEL: isize = 2;
@@ -192,7 +191,6 @@ mod win32_dlg {
                     let addr = read_edit(hwnd, ID_ADDR);
                     let code = read_edit(hwnd, ID_CODE);
                     let name = read_edit(hwnd, ID_NAME);
-                    let group = read_edit(hwnd, ID_GROUP);
                     let hauto = GetDlgItem(hwnd, ID_AUTO as i32);
                     let checked = SendMessageW(hauto, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
                     if !addr.is_empty() && !code.is_empty() {
@@ -201,7 +199,7 @@ mod win32_dlg {
                                 manager_addr: addr,
                                 pairing_code: code,
                                 display_name: name,
-                                group_name: group,
+                                group_name: "기본".into(),
                                 enable_autostart: checked,
                             });
                         });
@@ -265,7 +263,7 @@ mod win32_dlg {
     pub fn run_dialog(
         default_addr: &str,
         default_name: &str,
-        default_group: &str,
+        _default_group: &str,
     ) -> Option<PairingDialogResult> {
         DIALOG_RESULT.with(|s| *s.borrow_mut() = None);
         unsafe {
@@ -294,7 +292,7 @@ mod win32_dlg {
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 390,
-                265,
+                232,
                 0,
                 0,
                 hinst,
@@ -314,9 +312,6 @@ mod win32_dlg {
             add_ctrl(hwnd, hinst, font, "STATIC", "PC 표시 이름:", 0, 16, 86, 130, 20, 0);
             add_ctrl(hwnd, hinst, font, "EDIT", default_name, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 152, 84, 205, 22, ID_NAME);
 
-            add_ctrl(hwnd, hinst, font, "STATIC", "그룹 이름:", 0, 16, 120, 130, 20, 0);
-            add_ctrl(hwnd, hinst, font, "EDIT", default_group, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 152, 118, 205, 22, ID_GROUP);
-
             let chk = add_ctrl(
                 hwnd,
                 hinst,
@@ -325,15 +320,15 @@ mod win32_dlg {
                 "Windows 시작 시 자동 실행 등록",
                 WS_TABSTOP | BS_AUTOCHECKBOX,
                 16,
-                154,
+                120,
                 320,
                 22,
                 ID_AUTO,
             );
             SendMessageW(chk, BM_SETCHECK, BST_CHECKED, 0);
 
-            add_ctrl(hwnd, hinst, font, "BUTTON", "페어링 연결", WS_TABSTOP | BS_DEFPUSHBUTTON, 162, 188, 95, 28, ID_OK);
-            add_ctrl(hwnd, hinst, font, "BUTTON", "취소", WS_TABSTOP, 265, 188, 92, 28, ID_CANCEL);
+            add_ctrl(hwnd, hinst, font, "BUTTON", "페어링 연결", WS_TABSTOP | BS_DEFPUSHBUTTON, 162, 154, 95, 28, ID_OK);
+            add_ctrl(hwnd, hinst, font, "BUTTON", "취소", WS_TABSTOP, 265, 154, 92, 28, ID_CANCEL);
 
             let mut msg = MSG {
                 hwnd: 0,

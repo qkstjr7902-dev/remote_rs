@@ -64,7 +64,7 @@ impl Default for ClientConfig {
             pinned_cert_sha256: None,
             device_id: format!("rust-{host}"),
             display_name: host,
-            group_name: "그룹 A".into(),
+            group_name: "기본".into(),
             allow_input: true,
         }
     }

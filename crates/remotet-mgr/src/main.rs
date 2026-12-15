@@ -48,6 +48,7 @@ struct RemoteTMgrApp {
     event_rx: mpsc::Receiver<String>,
 
     selected_group: String,
+    new_group_input: String,
     selected_sessions: BTreeSet<u64>,
     open_viewports: BTreeSet<u64>,
     pending_tile_rects: BTreeMap<u64, (egui::Pos2, egui::Vec2)>,
@@ -91,7 +92,10 @@ impl RemoteTMgrApp {
             .unwrap_or_else(|_| std::path::PathBuf::from("."))
             .join("config");
         let config_store = ConfigStore::new(&config_dir);
-        let (config, recovery_notice) = config_store.load_or_recover();
+        let (mut config, recovery_notice) = config_store.load_or_recover();
+        if !config.groups.iter().any(|g| g == "기본") {
+            config.groups.insert(1.min(config.groups.len()), "기본".into());
+        }
 
         let (event_tx, event_rx) = mpsc::channel::<String>(512);
         let mut logs = LogRingBuffer::new(DEFAULT_LOG_RING_CAPACITY);
@@ -158,6 +162,7 @@ impl RemoteTMgrApp {
             logs,
             event_rx,
             selected_group: "전체".to_string(),
+            new_group_input: String::new(),
             selected_sessions: BTreeSet::new(),
             open_viewports: BTreeSet::new(),
             pending_tile_rects: BTreeMap::new(),
@@ -566,6 +571,7 @@ impl eframe::App for RemoteTMgrApp {
             .default_width(210.0)
             .show(ctx, |ui| {
                 ui.heading("그룹");
+                let mut group_to_delete: Option<String> = None;
                 for grp in &self.config.groups.clone() {
                     let count = if grp == "전체" {
                         snapshots.len()
@@ -576,13 +582,45 @@ impl eframe::App for RemoteTMgrApp {
                             .count()
                     };
                     let selected = self.selected_group == *grp;
-                    if ui
-                        .selectable_label(selected, format!("{grp} ({count})"))
-                        .clicked()
-                    {
+                    let resp = ui.selectable_label(selected, format!("{grp} ({count})"));
+                    if resp.clicked() {
                         self.selected_group = grp.clone();
                     }
+                    if grp != "전체" && grp != "기본" {
+                        resp.context_menu(|ui| {
+                            if ui.button("🗑 그룹 삭제 (기본으로 이동)").clicked() {
+                                group_to_delete = Some(grp.clone());
+                                ui.close_menu();
+                            }
+                        });
+                    }
                 }
+                if let Some(del_grp) = group_to_delete {
+                    self.config.groups.retain(|g| g != &del_grp);
+                    self.devices.reassign_group(&del_grp, "기본");
+                    self.registry.reassign_session_group(&del_grp, "기본");
+                    if self.selected_group == del_grp {
+                        self.selected_group = "전체".into();
+                    }
+                    let _ = self.config_store.save_atomic(&self.config);
+                    self.logs.push(format!("그룹 삭제: {del_grp} -> 기본으로 이동"));
+                }
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_group_input)
+                            .hint_text("새 그룹명...")
+                            .desired_width(120.0),
+                    );
+                    if ui.small_button("+ 추가").clicked() {
+                        let name = self.new_group_input.trim().to_string();
+                        if !name.is_empty() && !self.config.groups.contains(&name) {
+                            self.config.groups.push(name.clone());
+                            let _ = self.config_store.save_atomic(&self.config);
+                            self.logs.push(format!("그룹 추가: {name}"));
+                            self.new_group_input.clear();
+                        }
+                    }
+                });
 
                 ui.separator();
                 ui.heading("그룹 제어");
@@ -642,7 +680,14 @@ impl eframe::App for RemoteTMgrApp {
                     paired_devices.len(),
                     offline_devices.len()
                 ));
-                ui.small("우클릭: 차단 / 삭제");
+                ui.small("우클릭: 그룹 변경 / 차단 / 삭제");
+                let assignable_groups: Vec<String> = self
+                    .config
+                    .groups
+                    .iter()
+                    .filter(|g| g.as_str() != "전체")
+                    .cloned()
+                    .collect();
                 egui::ScrollArea::vertical()
                     .id_salt("paired_devices_scroll")
                     .max_height(220.0)
@@ -656,12 +701,30 @@ impl eframe::App for RemoteTMgrApp {
                             } else {
                                 ("🔴", egui::Color32::from_rgb(255, 105, 105))
                             };
-                            let label = egui::RichText::new(format!("{status} {}", dev.display_name))
-                                .color(color);
+                            let label = egui::RichText::new(format!(
+                                "{status} {} [{}]",
+                                dev.display_name, dev.group_name
+                            ))
+                            .color(color);
                             let resp = ui.add(
                                 egui::Label::new(label).sense(egui::Sense::click()),
                             );
                             resp.context_menu(|ui| {
+                                ui.menu_button("📁 그룹 변경", |ui| {
+                                    for g in &assignable_groups {
+                                        let is_cur = dev.group_name == *g;
+                                        if ui.selectable_label(is_cur, g).clicked() {
+                                            self.devices.set_group(&dev.device_id, g.clone());
+                                            self.registry.set_device_group(&dev.device_id, g);
+                                            self.logs.push(format!(
+                                                "그룹 변경: {} -> {}",
+                                                dev.display_name, g
+                                            ));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                                ui.separator();
                                 let toggle_text = if dev.revoked {
                                     "✅ 차단 해제 (허용)"
                                 } else {

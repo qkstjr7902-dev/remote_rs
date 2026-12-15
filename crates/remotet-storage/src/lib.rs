@@ -60,7 +60,7 @@ impl Default for ManagerConfig {
             group_random_delay_max_ms: 1000,
             pause_when_minimized: true,
             show_log_panel: true,
-            groups: vec!["전체".into(), "그룹 A".into(), "그룹 B".into(), "그룹 C".into()],
+            groups: vec!["전체".into(), "기본".into()],
         }
     }
 }
@@ -297,6 +297,42 @@ impl DeviceRegistryStore {
             let _ = self.persist();
         }
         changed
+    }
+
+    pub fn set_group(&self, device_id: &str, new_group: String) -> bool {
+        let changed = {
+            let mut map = self.devices.write().expect("devices lock");
+            if let Some(rec) = map.get_mut(device_id) {
+                rec.group_name = new_group;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let _ = self.persist();
+        }
+        changed
+    }
+
+    pub fn reassign_group(&self, old_group: &str, fallback_group: &str) {
+        let mut changed = false;
+        {
+            let mut map = self.devices.write().expect("devices lock");
+            for rec in map.values_mut() {
+                if rec.group_name == old_group {
+                    rec.group_name = fallback_group.to_string();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = self.persist();
+        }
+    }
+
+    pub fn get_device(&self, device_id: &str) -> Option<PairedDevice> {
+        self.devices.read().expect("devices lock").get(device_id).cloned()
     }
 
     pub fn remove_device(&self, device_id: &str) -> bool {
