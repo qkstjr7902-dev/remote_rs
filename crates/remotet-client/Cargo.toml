@@ -13,5 +13,6 @@ remotet-storage = { path = "../remotet-storage" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

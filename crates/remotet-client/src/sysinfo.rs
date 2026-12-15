@@ -1,3 +1,21 @@
+/// Lowers client process priority to `BELOW_NORMAL_PRIORITY_CLASS` so background
+/// capture/networking never interferes with foreground applications or games.
+#[cfg(windows)]
+pub fn lower_process_priority() {
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetPriorityClass(h_process: isize, dw_priority_class: u32) -> i32;
+    }
+    unsafe {
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn lower_process_priority() {}
+
 /// Zero-allocation Windows system telemetry (RAM used MB + real CPU% via GetSystemTimes).
 #[derive(Default)]
 pub struct CpuSampler {

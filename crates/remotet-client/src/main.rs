@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod capture;
 mod input;
 mod setup_gui;
@@ -19,12 +21,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 /// Max concurrent inbound file pushes (prevents file-handle/disk exhaustion on abandoned pushes).
 const MAX_CONCURRENT_PUSHES: usize = 8;
 /// Evict incomplete inbound pushes idle for more than 5 minutes.
 const STALE_PUSH_TIMEOUT: Duration = Duration::from_secs(300);
+/// After 60 seconds with zero screen changes in Grid mode, slow capture down to 0.5 FPS.
+const IDLE_SLEEP_THRESHOLD: Duration = Duration::from_secs(60);
+/// Bounded outbound packet channel (prevents OOM during large Pull transfers).
+const CLIENT_OUTBOUND_CAPACITY: usize = 48;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -109,6 +117,7 @@ fn load_config() -> (ClientConfig, Option<String>, bool) {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 1)]
 async fn main() {
+    sysinfo::lower_process_priority();
     tracing_subscriber::fmt().with_env_filter("info").init();
     let (mut cfg, mut pair_code, force_setup) = load_config();
 
@@ -224,6 +233,33 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
     out.clear();
 
     let (mut reader, mut writer) = tokio::io::split(stream);
+    let session_cancel = CancellationToken::new();
+    let (pkt_tx, mut pkt_rx) = mpsc::channel::<Packet>(CLIENT_OUTBOUND_CAPACITY);
+
+    // Dedicated async writer task: decouples large PullRequest file streaming from Input/Heartbeat.
+    let writer_cancel = session_cancel.clone();
+    let writer_task = tokio::spawn(async move {
+        let mut wbuf = BytesMut::with_capacity(80 * 1024);
+        loop {
+            tokio::select! {
+                _ = writer_cancel.cancelled() => break,
+                pkt = pkt_rx.recv() => {
+                    let Some(pkt) = pkt else { break; };
+                    wbuf.clear();
+                    if encode_packet(&pkt, &mut wbuf).is_err() {
+                        break;
+                    }
+                    if writer.write_all(&wbuf).await.is_err() {
+                        break;
+                    }
+                    if wbuf.capacity() > 256 * 1024 {
+                        wbuf = BytesMut::with_capacity(80 * 1024);
+                    }
+                }
+            }
+        }
+    });
+
     let mut read_buf = BytesMut::with_capacity(16 * 1024);
     let mut mode = StreamMode::GridThumbnail {
         width: 256,
@@ -235,20 +271,28 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
     let mut pixel_buf: Vec<u8> = Vec::with_capacity(256 * 144 * 4);
     let mut jpeg_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
     let mut last_frame_hash: Option<u64> = None;
+    let mut last_screen_change = Instant::now();
+    let mut idle_sleep_active = false;
     let mut active_pushes: BTreeMap<u64, (StreamingFileReceiver, Instant)> = BTreeMap::new();
     let mut cpu_sampler = sysinfo::CpuSampler::default();
     let mut frame_tick = make_frame_interval(mode);
     let mut hb_tick = tokio::time::interval(Duration::from_secs(5));
     hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    loop {
+    let session_res: Result<(), String> = 'session: loop {
         tokio::select! {
             res = reader.read_buf(&mut read_buf) => {
-                let n = res.map_err(|e| format!("read error: {e}"))?;
+                let n = match res {
+                    Ok(n) => n,
+                    Err(e) => break 'session Err(format!("read error: {e}")),
+                };
                 if n == 0 {
-                    return Ok(());
+                    break 'session Ok(());
                 }
-                while let Some(pkt) = try_decode_packet(&mut read_buf).map_err(|e| e.to_string())? {
+                while let Some(pkt) = match try_decode_packet(&mut read_buf) {
+                    Ok(p) => p,
+                    Err(e) => break 'session Err(e.to_string()),
+                } {
                     match pkt {
                         Packet::Control(ControlMessage::PairOk {
                             device_token,
@@ -256,8 +300,10 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                             session_id,
                             initial_mode,
                         }) => {
-                            let enc = remotet_storage::dpapi::protect_to_hex(&device_token)
-                                .map_err(|e| format!("DPAPI protect failed: {e}"))?;
+                            let enc = match remotet_storage::dpapi::protect_to_hex(&device_token) {
+                                Ok(v) => v,
+                                Err(e) => break 'session Err(format!("DPAPI protect failed: {e}")),
+                            };
                             cfg.encrypted_token_hex = Some(enc);
                             cfg.pinned_cert_sha256 = Some(cert_sha256);
                             save_config(cfg);
@@ -267,21 +313,27 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                             );
                             mode = initial_mode;
                             last_frame_hash = None;
+                            idle_sleep_active = false;
+                            last_screen_change = Instant::now();
                             frame_tick = make_frame_interval(mode);
                         }
                         Packet::Control(ControlMessage::AuthOk { session_id, initial_mode }) => {
                             info!("Authenticated as session #{session_id}, mode={initial_mode:?}");
                             mode = initial_mode;
                             last_frame_hash = None;
+                            idle_sleep_active = false;
+                            last_screen_change = Instant::now();
                             frame_tick = make_frame_interval(mode);
                         }
                         Packet::Control(ControlMessage::AuthRejected { reason }) => {
-                            return Err(format!("authentication rejected by manager: {reason}"));
+                            break 'session Err(format!("authentication rejected by manager: {reason}"));
                         }
                         Packet::Control(ControlMessage::ModeSwitch(new_mode)) => {
                             info!("Mode switched -> {new_mode:?}");
                             mode = new_mode;
                             last_frame_hash = None;
+                            idle_sleep_active = false;
+                            last_screen_change = Instant::now();
                             frame_tick = make_frame_interval(mode);
                             // Reclaim RAM and GDI bitmap handles when leaving Active1to1 or pausing.
                             match mode {
@@ -304,20 +356,24 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                         Packet::Control(ControlMessage::Input(ev)) => {
                             if cfg.allow_input {
                                 input::inject_input(&ev);
+                                // Wake up from adaptive idle sleep immediately on user input.
+                                last_screen_change = Instant::now();
+                                if idle_sleep_active {
+                                    idle_sleep_active = false;
+                                    frame_tick = make_frame_interval(mode);
+                                }
                             }
                         }
                         Packet::Control(ControlMessage::GroupCommand(action)) => {
                             let (ack_seq, ok, detail) = handle_group_action(&action).await;
-                            out.clear();
-                            encode_packet(&Packet::Control(ControlMessage::Ack {
+                            let _ = pkt_tx.try_send(Packet::Control(ControlMessage::Ack {
                                 seq: ack_seq,
                                 ok,
                                 detail,
-                            }), &mut out).map_err(|e| e.to_string())?;
-                            writer.write_all(&out).await.map_err(|e| e.to_string())?;
+                            }));
                         }
                         Packet::File(fmsg) => {
-                            handle_file_message(fmsg, &mut active_pushes, &mut out, &mut writer).await?;
+                            handle_file_message(fmsg, &mut active_pushes, &pkt_tx, &session_cancel).await;
                         }
                         _ => {}
                     }
@@ -327,13 +383,17 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                 // Evict stale incomplete file pushes to guarantee zero leaked file handles / .part files.
                 active_pushes.retain(|_, (_, last_touch)| last_touch.elapsed() < STALE_PUSH_TIMEOUT);
 
-                out.clear();
-                encode_packet(&Packet::Control(ControlMessage::Heartbeat {
-                    timestamp_ms: now_ms(),
-                    cpu_percent: cpu_sampler.sample_percent(),
-                    mem_mb: sysinfo::system_memory_used_mb(),
-                }), &mut out).map_err(|e| e.to_string())?;
-                writer.write_all(&out).await.map_err(|e| e.to_string())?;
+                if pkt_tx
+                    .try_send(Packet::Control(ControlMessage::Heartbeat {
+                        timestamp_ms: now_ms(),
+                        cpu_percent: cpu_sampler.sample_percent(),
+                        mem_mb: sysinfo::system_memory_used_mb(),
+                    }))
+                    .is_err()
+                    && pkt_tx.is_closed()
+                {
+                    break 'session Err("outbound writer closed".into());
+                }
             }
             _ = frame_tick.tick() => {
                 let (dst_w, dst_h, jpeg_quality) = match mode {
@@ -349,9 +409,24 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                 // Skip encoding & network transmission when the screen has not changed.
                 let hash = fast_frame_hash(&pixel_buf);
                 if last_frame_hash == Some(hash) {
+                    // Adaptive idle sleep: after 60s unchanged in Grid mode, slow down to 0.5 FPS.
+                    if matches!(mode, StreamMode::GridThumbnail { .. })
+                        && !idle_sleep_active
+                        && last_screen_change.elapsed() >= IDLE_SLEEP_THRESHOLD
+                    {
+                        idle_sleep_active = true;
+                        let mut slow = tokio::time::interval(Duration::from_secs(2));
+                        slow.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        frame_tick = slow;
+                    }
                     continue;
                 }
                 last_frame_hash = Some(hash);
+                last_screen_change = Instant::now();
+                if idle_sleep_active {
+                    idle_sleep_active = false;
+                    frame_tick = make_frame_interval(mode);
+                }
 
                 jpeg_buf.clear();
                 let encoder = jpeg_encoder::Encoder::new(&mut jpeg_buf, jpeg_quality);
@@ -361,7 +436,6 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                 }
 
                 seq += 1;
-                out.clear();
                 let frame = MediaFrame {
                     meta: MediaFrameMeta {
                         seq,
@@ -372,11 +446,16 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                     },
                     data: Bytes::copy_from_slice(&jpeg_buf),
                 };
-                encode_packet(&Packet::Media(frame), &mut out).map_err(|e| e.to_string())?;
-                writer.write_all(&out).await.map_err(|e| e.to_string())?;
+                // Drop frame if outbound channel is busy (e.g. during large Pull) rather than blocking.
+                let _ = pkt_tx.try_send(Packet::Media(frame));
             }
         }
-    }
+    };
+
+    session_cancel.cancel();
+    drop(pkt_tx);
+    let _ = writer_task.await;
+    session_res
 }
 
 fn fast_frame_hash(rgba: &[u8]) -> u64 {
@@ -432,12 +511,12 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-async fn handle_file_message<W: AsyncWriteExt + Unpin>(
+async fn handle_file_message(
     fmsg: FileMessage,
     active_pushes: &mut BTreeMap<u64, (StreamingFileReceiver, Instant)>,
-    out: &mut BytesMut,
-    writer: &mut W,
-) -> Result<(), String> {
+    pkt_tx: &mpsc::Sender<Packet>,
+    session_cancel: &CancellationToken,
+) {
     match fmsg {
         FileMessage::PushStart {
             transfer_id,
@@ -481,7 +560,7 @@ async fn handle_file_message<W: AsyncWriteExt + Unpin>(
                     active_pushes.insert(transfer_id, (rx, Instant::now()));
                 }
                 Err(e) => {
-                    send_file_result(transfer_id, false, e, out, writer).await?;
+                    send_file_result(transfer_id, false, e, pkt_tx).await;
                 }
             }
         }
@@ -494,7 +573,7 @@ async fn handle_file_message<W: AsyncWriteExt + Unpin>(
                 *last_touch = Instant::now();
                 if let Err(e) = rx.write_chunk(&data) {
                     active_pushes.remove(&transfer_id);
-                    send_file_result(transfer_id, false, e, out, writer).await?;
+                    send_file_result(transfer_id, false, e, pkt_tx).await;
                 }
             }
         }
@@ -512,10 +591,10 @@ async fn handle_file_message<W: AsyncWriteExt + Unpin>(
                                 transfer_id,
                                 true,
                                 "SHA-256 검증 완료, 자가 업데이트 재시작 중".into(),
-                                out,
-                                writer,
+                                pkt_tx,
                             )
-                            .await?;
+                            .await;
+                            tokio::time::sleep(Duration::from_millis(200)).await;
                             if let Err(e) = trigger_self_update(&saved_path) {
                                 warn!("Self-update launch failed: {e}");
                             } else {
@@ -531,11 +610,11 @@ async fn handle_file_message<W: AsyncWriteExt + Unpin>(
                                     Err(e) => detail.push_str(&format!(" (실행 실패: {e})")),
                                 }
                             }
-                            send_file_result(transfer_id, true, detail, out, writer).await?;
+                            send_file_result(transfer_id, true, detail, pkt_tx).await;
                         }
                     }
                     Err(e) => {
-                        send_file_result(transfer_id, false, e, out, writer).await?;
+                        send_file_result(transfer_id, false, e, pkt_tx).await;
                     }
                 }
             }
@@ -544,137 +623,140 @@ async fn handle_file_message<W: AsyncWriteExt + Unpin>(
             transfer_id,
             remote_path,
         } => {
-            let path = PathBuf::from(&remote_path);
-            let file_name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file.bin")
-                .to_string();
-            let path_for_hash = path.clone();
-            let hash_res =
-                tokio::task::spawn_blocking(move || file_sha256_and_size(&path_for_hash)).await;
-            let (sha256_hex, total_bytes) = match hash_res {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) => {
-                    send_file_result(transfer_id, false, e, out, writer).await?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    send_file_result(transfer_id, false, e.to_string(), out, writer).await?;
-                    return Ok(());
-                }
-            };
+            // Stream large Pull files in a dedicated background task so Input/Heartbeat stay at 0ms latency!
+            let tx = pkt_tx.clone();
+            let cancel = session_cancel.child_token();
+            tokio::spawn(async move {
+                let path = PathBuf::from(&remote_path);
+                let file_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file.bin")
+                    .to_string();
+                let path_for_hash = path.clone();
+                let hash_res =
+                    tokio::task::spawn_blocking(move || file_sha256_and_size(&path_for_hash)).await;
+                let (sha256_hex, total_bytes) = match hash_res {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => {
+                        send_file_result(transfer_id, false, e, &tx).await;
+                        return;
+                    }
+                    Err(e) => {
+                        send_file_result(transfer_id, false, e.to_string(), &tx).await;
+                        return;
+                    }
+                };
 
-            out.clear();
-            encode_packet(
-                &Packet::File(FileMessage::PullMeta {
-                    transfer_id,
-                    file_name,
-                    total_bytes,
-                    sha256_hex: sha256_hex.clone(),
-                }),
-                out,
-            )
-            .map_err(|e| e.to_string())?;
-            writer.write_all(out).await.map_err(|e| e.to_string())?;
-
-            let mut file = tokio::fs::File::open(&path)
-                .await
-                .map_err(|e| format!("open pull file: {e}"))?;
-            let mut buf = vec![0u8; FILE_CHUNK_SIZE];
-            let mut offset: u64 = 0;
-            loop {
-                let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
-                if n == 0 {
-                    break;
-                }
-                out.clear();
-                encode_packet(
-                    &Packet::File(FileMessage::Chunk {
+                if tx
+                    .send(Packet::File(FileMessage::PullMeta {
                         transfer_id,
-                        offset,
-                        data: buf[..n].to_vec(),
-                    }),
-                    out,
-                )
-                .map_err(|e| e.to_string())?;
-                writer.write_all(out).await.map_err(|e| e.to_string())?;
-                offset += n as u64;
-            }
-            out.clear();
-            encode_packet(
-                &Packet::File(FileMessage::Finish {
-                    transfer_id,
-                    sha256_hex,
-                }),
-                out,
-            )
-            .map_err(|e| e.to_string())?;
-            writer.write_all(out).await.map_err(|e| e.to_string())?;
-        }
-        FileMessage::ListDirRequest { req_id, path } => {
-            let target = if path.trim().is_empty() {
-                default_receive_dir()
-            } else {
-                PathBuf::from(&path)
-            };
-            let display_path = target.to_string_lossy().to_string();
-            let (entries, error) = tokio::task::spawn_blocking(move || match fs::read_dir(&target) {
-                Ok(rd) => {
-                    let mut list = Vec::new();
-                    for entry in rd.flatten().take(200) {
-                        if let Ok(meta) = entry.metadata() {
-                            list.push(DirEntryInfo {
-                                name: entry.file_name().to_string_lossy().to_string(),
-                                is_dir: meta.is_dir(),
-                                size_bytes: meta.len(),
+                        file_name,
+                        total_bytes,
+                        sha256_hex: sha256_hex.clone(),
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+
+                let Ok(mut file) = tokio::fs::File::open(&path).await else {
+                    send_file_result(transfer_id, false, "open pull file failed".into(), &tx).await;
+                    return;
+                };
+                let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+                let mut offset: u64 = 0;
+                loop {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    match file.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let pkt = Packet::File(FileMessage::Chunk {
+                                transfer_id,
+                                offset,
+                                data: buf[..n].to_vec(),
                             });
+                            if tx.send(pkt).await.is_err() {
+                                return;
+                            }
+                            offset += n as u64;
+                        }
+                        Err(e) => {
+                            send_file_result(transfer_id, false, e.to_string(), &tx).await;
+                            return;
                         }
                     }
-                    list.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
-                    (list, None)
                 }
-                Err(e) => (Vec::new(), Some(e.to_string())),
-            })
-            .await
-            .unwrap_or_else(|e| (Vec::new(), Some(e.to_string())));
-            out.clear();
-            encode_packet(
-                &Packet::File(FileMessage::ListDirResponse {
-                    req_id,
-                    path: display_path,
-                    entries,
-                    error,
-                }),
-                out,
-            )
-            .map_err(|e| e.to_string())?;
-            writer.write_all(out).await.map_err(|e| e.to_string())?;
+                let _ = tx
+                    .send(Packet::File(FileMessage::Finish {
+                        transfer_id,
+                        sha256_hex,
+                    }))
+                    .await;
+            });
+        }
+        FileMessage::ListDirRequest { req_id, path } => {
+            let tx = pkt_tx.clone();
+            tokio::spawn(async move {
+                let target = if path.trim().is_empty() {
+                    default_receive_dir()
+                } else {
+                    PathBuf::from(&path)
+                };
+                let display_path = target.to_string_lossy().to_string();
+                let (entries, error) =
+                    tokio::task::spawn_blocking(move || match fs::read_dir(&target) {
+                        Ok(rd) => {
+                            let mut list = Vec::new();
+                            for entry in rd.flatten().take(200) {
+                                if let Ok(meta) = entry.metadata() {
+                                    list.push(DirEntryInfo {
+                                        name: entry.file_name().to_string_lossy().to_string(),
+                                        is_dir: meta.is_dir(),
+                                        size_bytes: meta.len(),
+                                    });
+                                }
+                            }
+                            list.sort_by(|a, b| {
+                                b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name))
+                            });
+                            (list, None)
+                        }
+                        Err(e) => (Vec::new(), Some(e.to_string())),
+                    })
+                    .await
+                    .unwrap_or_else(|e| (Vec::new(), Some(e.to_string())));
+
+                let _ = tx
+                    .send(Packet::File(FileMessage::ListDirResponse {
+                        req_id,
+                        path: display_path,
+                        entries,
+                        error,
+                    }))
+                    .await;
+            });
         }
         _ => {}
     }
-    Ok(())
 }
 
-async fn send_file_result<W: AsyncWriteExt + Unpin>(
+async fn send_file_result(
     transfer_id: u64,
     ok: bool,
     detail: String,
-    out: &mut BytesMut,
-    writer: &mut W,
-) -> Result<(), String> {
-    out.clear();
-    encode_packet(
-        &Packet::File(FileMessage::TransferResult {
+    pkt_tx: &mpsc::Sender<Packet>,
+) {
+    let _ = pkt_tx
+        .send(Packet::File(FileMessage::TransferResult {
             transfer_id,
             ok,
             detail,
-        }),
-        out,
-    )
-    .map_err(|e| e.to_string())?;
-    writer.write_all(out).await.map_err(|e| e.to_string())?;
-    Ok(())
+        }))
+        .await;
 }
 
 fn default_receive_dir() -> PathBuf {
