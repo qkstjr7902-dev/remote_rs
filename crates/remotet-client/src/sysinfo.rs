@@ -1,3 +1,78 @@
+/// Zero-allocation Windows system telemetry (RAM used MB + real CPU% via GetSystemTimes).
+#[derive(Default)]
+pub struct CpuSampler {
+    prev_idle: u64,
+    prev_total: u64,
+}
+
+impl CpuSampler {
+    pub fn sample_percent(&mut self) -> u8 {
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            #[allow(non_snake_case, clippy::upper_case_acronyms)]
+            struct FILETIME {
+                dwLowDateTime: u32,
+                dwHighDateTime: u32,
+            }
+
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetSystemTimes(
+                    lpIdleTime: *mut FILETIME,
+                    lpKernelTime: *mut FILETIME,
+                    lpUserTime: *mut FILETIME,
+                ) -> i32;
+            }
+
+            fn ft_to_u64(ft: &FILETIME) -> u64 {
+                ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+            }
+
+            let mut idle = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let mut kernel = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let mut user = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+
+            let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+            if ok == 0 {
+                return 0;
+            }
+            let idle_u = ft_to_u64(&idle);
+            let total_u = ft_to_u64(&kernel).saturating_add(ft_to_u64(&user));
+
+            if self.prev_total == 0 {
+                self.prev_idle = idle_u;
+                self.prev_total = total_u;
+                return 0;
+            }
+
+            let d_idle = idle_u.saturating_sub(self.prev_idle);
+            let d_total = total_u.saturating_sub(self.prev_total);
+            self.prev_idle = idle_u;
+            self.prev_total = total_u;
+
+            if d_total == 0 {
+                return 0;
+            }
+            let busy = d_total.saturating_sub(d_idle);
+            ((busy * 100) / d_total).min(100) as u8
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn system_memory_used_mb() -> u32 {
     #[repr(C)]

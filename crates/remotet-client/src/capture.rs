@@ -2,12 +2,14 @@
 /// Default implementation uses Win32 GDI StretchBlt + GetDIBits with RAII Drop cleanup.
 pub trait ScreenCapturer: Send {
     fn screen_size(&self) -> (u16, u16);
-    fn capture_rgba_scaled(
+    fn capture_bgra_scaled(
         &mut self,
         dst_w: u16,
         dst_h: u16,
-        out_rgba: &mut Vec<u8>,
+        out_bgra: &mut Vec<u8>,
     ) -> Result<(), String>;
+    /// Releases cached GDI bitmap when entering `StreamMode::Paused` to free GDI/RAM immediately.
+    fn release_cached_surface(&mut self);
 }
 
 #[cfg(windows)]
@@ -166,18 +168,21 @@ impl ScreenCapturer for Win32ScreenCapturer {
         (self.src_w as u16, self.src_h as u16)
     }
 
-    fn capture_rgba_scaled(
+    fn capture_bgra_scaled(
         &mut self,
         dst_w: u16,
         dst_h: u16,
-        out_rgba: &mut Vec<u8>,
+        out_bgra: &mut Vec<u8>,
     ) -> Result<(), String> {
         let w = dst_w.max(1);
         let h = dst_h.max(1);
         let byte_len = (w as usize) * (h as usize) * 4;
-        out_rgba.resize(byte_len, 255);
+        out_bgra.resize(byte_len, 255);
 
         unsafe {
+            self.src_w = win32_gdi::GetSystemMetrics(win32_gdi::SM_CXSCREEN).max(1);
+            self.src_h = win32_gdi::GetSystemMetrics(win32_gdi::SM_CYSCREEN).max(1);
+
             let screen_dc = win32_gdi::GetDC(0);
             if screen_dc == 0 {
                 return Err("GetDC(0) failed".into());
@@ -230,7 +235,7 @@ impl ScreenCapturer for Win32ScreenCapturer {
                 self.bitmap,
                 0,
                 h as u32,
-                out_rgba.as_mut_ptr(),
+                out_bgra.as_mut_ptr(),
                 &mut bmi,
                 win32_gdi::DIB_RGB_COLORS,
             );
@@ -240,12 +245,18 @@ impl ScreenCapturer for Win32ScreenCapturer {
                 return Err("GetDIBits failed".into());
             }
         }
-
-        // Convert BGRA -> RGBA in-place (zero extra allocation).
-        for px in out_rgba.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-            px[3] = 255;
-        }
+        // Keep native BGRA layout: jpeg-encoder encodes ColorType::Bgra directly (zero pixel-swap CPU).
         Ok(())
+    }
+
+    fn release_cached_surface(&mut self) {
+        unsafe {
+            if self.bitmap != 0 {
+                win32_gdi::DeleteObject(self.bitmap);
+                self.bitmap = 0;
+                self.cached_w = 0;
+                self.cached_h = 0;
+            }
+        }
     }
 }

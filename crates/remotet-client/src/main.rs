@@ -15,11 +15,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tracing::{info, warn};
+
+/// Max concurrent inbound file pushes (prevents file-handle/disk exhaustion on abandoned pushes).
+const MAX_CONCURRENT_PUSHES: usize = 8;
+/// Evict incomplete inbound pushes idle for more than 5 minutes.
+const STALE_PUSH_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -102,7 +107,7 @@ fn load_config() -> (ClientConfig, Option<String>, bool) {
     (cfg, pair_code, force_setup)
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::main(flavor = "multi_thread", worker_threads = 1)]
 async fn main() {
     tracing_subscriber::fmt().with_env_filter("info").init();
     let (mut cfg, mut pair_code, force_setup) = load_config();
@@ -183,7 +188,7 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
         .map_err(|e| format!("TLS 1.3 handshake failed: {e}"))?;
     info!("Connected to manager {} (TLS 1.3)", cfg.manager_addr);
 
-    let mut out = BytesMut::with_capacity(256 * 1024);
+    let mut out = BytesMut::with_capacity(64 * 1024);
     let handshake_msg = if let Some(code) = pair_code.as_ref() {
         ControlMessage::PairRequest {
             protocol_version: PROTOCOL_VERSION,
@@ -226,10 +231,12 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
         fps: 1,
     };
     let mut seq: u64 = 0;
-    let mut pixel_buf: Vec<u8> = Vec::with_capacity(960 * 540 * 4);
-    let mut jpeg_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    // Start small (grid 256x144 = 144 KB) instead of 2 MiB; grow only during 1:1 and shrink back!
+    let mut pixel_buf: Vec<u8> = Vec::with_capacity(256 * 144 * 4);
+    let mut jpeg_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
     let mut last_frame_hash: Option<u64> = None;
-    let mut active_pushes: BTreeMap<u64, StreamingFileReceiver> = BTreeMap::new();
+    let mut active_pushes: BTreeMap<u64, (StreamingFileReceiver, Instant)> = BTreeMap::new();
+    let mut cpu_sampler = sysinfo::CpuSampler::default();
     let mut frame_tick = make_frame_interval(mode);
     let mut hb_tick = tokio::time::interval(Duration::from_secs(5));
     hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -276,6 +283,23 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                             mode = new_mode;
                             last_frame_hash = None;
                             frame_tick = make_frame_interval(mode);
+                            // Reclaim RAM and GDI bitmap handles when leaving Active1to1 or pausing.
+                            match mode {
+                                StreamMode::Paused => {
+                                    capturer.release_cached_surface();
+                                    pixel_buf.clear();
+                                    pixel_buf.shrink_to_fit();
+                                    jpeg_buf.clear();
+                                    jpeg_buf.shrink_to(16 * 1024);
+                                }
+                                StreamMode::GridThumbnail { .. } => {
+                                    pixel_buf.clear();
+                                    pixel_buf.shrink_to(320 * 180 * 4);
+                                    jpeg_buf.clear();
+                                    jpeg_buf.shrink_to(32 * 1024);
+                                }
+                                StreamMode::Active1to1 { .. } => {}
+                            }
                         }
                         Packet::Control(ControlMessage::Input(ev)) => {
                             if cfg.allow_input {
@@ -300,10 +324,13 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                 }
             }
             _ = hb_tick.tick() => {
+                // Evict stale incomplete file pushes to guarantee zero leaked file handles / .part files.
+                active_pushes.retain(|_, (_, last_touch)| last_touch.elapsed() < STALE_PUSH_TIMEOUT);
+
                 out.clear();
                 encode_packet(&Packet::Control(ControlMessage::Heartbeat {
                     timestamp_ms: now_ms(),
-                    cpu_percent: 0,
+                    cpu_percent: cpu_sampler.sample_percent(),
                     mem_mb: sysinfo::system_memory_used_mb(),
                 }), &mut out).map_err(|e| e.to_string())?;
                 writer.write_all(&out).await.map_err(|e| e.to_string())?;
@@ -314,7 +341,7 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                     StreamMode::GridThumbnail { width, height, .. } => (width.min(320), height.min(180), 55u8),
                     StreamMode::Active1to1 { quality, .. } => (960, 540, quality.clamp(35, 90)),
                 };
-                if let Err(e) = capturer.capture_rgba_scaled(dst_w, dst_h, &mut pixel_buf) {
+                if let Err(e) = capturer.capture_bgra_scaled(dst_w, dst_h, &mut pixel_buf) {
                     warn!("Capture error: {e}");
                     continue;
                 }
@@ -328,7 +355,7 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
 
                 jpeg_buf.clear();
                 let encoder = jpeg_encoder::Encoder::new(&mut jpeg_buf, jpeg_quality);
-                if let Err(e) = encoder.encode(&pixel_buf, dst_w, dst_h, jpeg_encoder::ColorType::Rgba) {
+                if let Err(e) = encoder.encode(&pixel_buf, dst_w, dst_h, jpeg_encoder::ColorType::Bgra) {
                     warn!("JPEG encode error: {e}");
                     continue;
                 }
@@ -407,7 +434,7 @@ fn now_ms() -> u64 {
 
 async fn handle_file_message<W: AsyncWriteExt + Unpin>(
     fmsg: FileMessage,
-    active_pushes: &mut BTreeMap<u64, StreamingFileReceiver>,
+    active_pushes: &mut BTreeMap<u64, (StreamingFileReceiver, Instant)>,
     out: &mut BytesMut,
     writer: &mut W,
 ) -> Result<(), String> {
@@ -421,6 +448,11 @@ async fn handle_file_message<W: AsyncWriteExt + Unpin>(
             run_after_save,
             is_self_update,
         } => {
+            if active_pushes.len() >= MAX_CONCURRENT_PUSHES {
+                if let Some((&oldest_id, _)) = active_pushes.iter().min_by_key(|(_, (_, t))| *t) {
+                    active_pushes.remove(&oldest_id);
+                }
+            }
             let target_dir = if is_self_update {
                 std::env::current_exe()
                     .ok()
@@ -446,7 +478,7 @@ async fn handle_file_message<W: AsyncWriteExt + Unpin>(
                 is_self_update,
             ) {
                 Ok(rx) => {
-                    active_pushes.insert(transfer_id, rx);
+                    active_pushes.insert(transfer_id, (rx, Instant::now()));
                 }
                 Err(e) => {
                     send_file_result(transfer_id, false, e, out, writer).await?;
@@ -458,7 +490,8 @@ async fn handle_file_message<W: AsyncWriteExt + Unpin>(
             data,
             ..
         } => {
-            if let Some(rx) = active_pushes.get_mut(&transfer_id) {
+            if let Some((rx, last_touch)) = active_pushes.get_mut(&transfer_id) {
+                *last_touch = Instant::now();
                 if let Err(e) = rx.write_chunk(&data) {
                     active_pushes.remove(&transfer_id);
                     send_file_result(transfer_id, false, e, out, writer).await?;
@@ -469,7 +502,7 @@ async fn handle_file_message<W: AsyncWriteExt + Unpin>(
             transfer_id,
             sha256_hex,
         } => {
-            if let Some(rx) = active_pushes.remove(&transfer_id) {
+            if let Some((rx, _)) = active_pushes.remove(&transfer_id) {
                 let run_after = rx.run_after_save;
                 let self_update = rx.is_self_update;
                 match rx.finish(&sha256_hex) {
@@ -586,7 +619,7 @@ async fn handle_file_message<W: AsyncWriteExt + Unpin>(
                 PathBuf::from(&path)
             };
             let display_path = target.to_string_lossy().to_string();
-            let (entries, error) = match fs::read_dir(&target) {
+            let (entries, error) = tokio::task::spawn_blocking(move || match fs::read_dir(&target) {
                 Ok(rd) => {
                     let mut list = Vec::new();
                     for entry in rd.flatten().take(200) {
@@ -602,7 +635,9 @@ async fn handle_file_message<W: AsyncWriteExt + Unpin>(
                     (list, None)
                 }
                 Err(e) => (Vec::new(), Some(e.to_string())),
-            };
+            })
+            .await
+            .unwrap_or_else(|e| (Vec::new(), Some(e.to_string())));
             out.clear();
             encode_packet(
                 &Packet::File(FileMessage::ListDirResponse {
