@@ -103,6 +103,10 @@ pub enum ControlMessage {
         timestamp_ms: u64,
         cpu_percent: u8,
         mem_mb: u32,
+        rtt_ms: u16,
+    },
+    HeartbeatPong {
+        echo_timestamp_ms: u64,
     },
     Input(InputEvent),
     GroupCommand(GroupAction),

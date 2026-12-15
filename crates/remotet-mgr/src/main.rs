@@ -525,7 +525,10 @@ impl eframe::App for RemoteTMgrApp {
                 ui.separator();
             }
             ui.horizontal(|ui| {
+                let total_kbps: f32 = snapshots.iter().map(|(s, _)| s.rx_kbps).sum();
                 ui.label(format!("접속 PC: {}대", snapshots.len()));
+                ui.separator();
+                ui.label(format!("총 수신: {:.1} KB/s", total_kbps));
                 ui.separator();
                 ui.label(format!("선택됨: {}대", self.selected_sessions.len()));
                 ui.separator();
@@ -727,8 +730,8 @@ impl eframe::App for RemoteTMgrApp {
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
                                                     ui.small(format!(
-                                                        "CPU {}% | {}MB",
-                                                        snap.cpu_percent, snap.mem_mb
+                                                        "CPU {}% | {}ms | {:.0}KB/s",
+                                                        snap.cpu_percent, snap.rtt_ms, snap.rx_kbps
                                                     ));
                                                 },
                                             );

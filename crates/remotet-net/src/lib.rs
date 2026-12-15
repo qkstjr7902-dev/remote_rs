@@ -26,11 +26,24 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-/// Bounded outgoing packet queue per session (prevents slow clients from accumulating RAM).
-const OUTBOUND_PKT_CAPACITY: usize = 96;
+/// Bounded high-priority queue (Input, ModeSwitch, HeartbeatPong, GroupCommand).
+const OUTBOUND_HIGH_CAPACITY: usize = 64;
+/// Bounded low-priority queue (64 KiB File chunks — never starves Input/Control).
+const OUTBOUND_LOW_CAPACITY: usize = 64;
 
 /// Max completed/active transfer entries retained in memory for UI display.
 const MAX_TRANSFER_HISTORY: usize = 32;
+
+/// Enables `TCP_NODELAY` and OS-level TCP Keepalive (15s idle, 5s probe interval)
+/// so half-open connections (router reboot / NAT expiry / unplugged LAN) are detected fast.
+pub fn configure_tcp_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock = socket2::SockRef::from(stream);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
+    let _ = sock.set_tcp_keepalive(&ka);
+}
 
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -57,6 +70,8 @@ pub struct SessionSnapshot {
     pub mode: StreamMode,
     pub cpu_percent: u8,
     pub mem_mb: u32,
+    pub rtt_ms: u16,
+    pub rx_kbps: f32,
     pub frames_received: u64,
     pub last_seen_ms: u64,
 }
@@ -82,10 +97,11 @@ pub struct RemoteDirListing {
 }
 
 /// Owns a single connected client's lifecycle.
-/// Dropping or cancelling `cancel` immediately terminates read/write tasks and frees buffers.
+/// Uses split High/Low priority outbound queues so 64 KiB file chunks never delay Input/Control.
 pub struct SessionHandle {
     pub meta: RwLock<SessionSnapshot>,
-    pub pkt_tx: mpsc::Sender<Packet>,
+    pub high_tx: mpsc::Sender<Packet>,
+    pub low_tx: mpsc::Sender<Packet>,
     /// Latest-frame watch channel: always holds at most 1 frame (overwrite-on-new, zero backlog).
     pub latest_frame_rx: watch::Receiver<Option<Arc<MediaFrame>>>,
     pub cancel: CancellationToken,
@@ -98,17 +114,18 @@ impl SessionHandle {
 
     pub fn try_send_control(&self, msg: ControlMessage) -> Result<(), NetError> {
         let id = self.meta.read().expect("session meta lock").session_id;
-        self.pkt_tx
+        self.high_tx
             .try_send(Packet::Control(msg))
             .map_err(|_| NetError::SendFailed(id))
     }
 
     pub async fn send_packet(&self, pkt: Packet) -> Result<(), NetError> {
         let id = self.meta.read().expect("session meta lock").session_id;
-        self.pkt_tx
-            .send(pkt)
-            .await
-            .map_err(|_| NetError::SendFailed(id))
+        let tx = match &pkt {
+            Packet::Control(_) => &self.high_tx,
+            Packet::Media(_) | Packet::File(_) => &self.low_tx,
+        };
+        tx.send(pkt).await.map_err(|_| NetError::SendFailed(id))
     }
 
     pub fn set_mode(&self, mode: StreamMode) -> Result<(), NetError> {
@@ -643,7 +660,7 @@ async fn handle_client_connection(
     registry: SessionRegistry,
     cancel: CancellationToken,
 ) -> Result<(), NetError> {
-    let _ = tcp_stream.set_nodelay(true);
+    configure_tcp_socket(&tcp_stream);
     let mut stream =
         tokio::time::timeout(Duration::from_secs(5), auth.tls_acceptor.accept(tcp_stream))
             .await
@@ -769,7 +786,8 @@ async fn handle_client_connection(
     };
 
     let session_id = registry.alloc_id();
-    let (pkt_tx, mut pkt_rx) = mpsc::channel::<Packet>(OUTBOUND_PKT_CAPACITY);
+    let (high_tx, mut high_rx) = mpsc::channel::<Packet>(OUTBOUND_HIGH_CAPACITY);
+    let (low_tx, mut low_rx) = mpsc::channel::<Packet>(OUTBOUND_LOW_CAPACITY);
     let (frame_tx, frame_rx) = watch::channel::<Option<Arc<MediaFrame>>>(None);
 
     let snapshot = SessionSnapshot {
@@ -784,13 +802,16 @@ async fn handle_client_connection(
         mode: initial_mode,
         cpu_percent: 0,
         mem_mb: 0,
+        rtt_ms: 0,
+        rx_kbps: 0.0,
         frames_received: 0,
         last_seen_ms: now_ms(),
     };
 
     let handle = Arc::new(SessionHandle {
         meta: RwLock::new(snapshot),
-        pkt_tx,
+        high_tx,
+        low_tx,
         latest_frame_rx: frame_rx,
         cancel: cancel.clone(),
     });
@@ -818,29 +839,32 @@ async fn handle_client_connection(
 
     let (mut reader, mut writer) = tokio::io::split(stream);
 
-    // Writer task (sends both Control and File packets)
+    // Priority writer task: `biased` always drains High (Input/Control/Pong) before Low (File/Media).
     let write_cancel = cancel.clone();
     let writer_task = tokio::spawn(async move {
         let mut out = BytesMut::with_capacity(80 * 1024);
         loop {
-            tokio::select! {
+            let pkt = tokio::select! {
+                biased;
                 _ = write_cancel.cancelled() => break,
-                pkt = pkt_rx.recv() => {
-                    let Some(pkt) = pkt else { break; };
-                    out.clear();
-                    if encode_packet(&pkt, &mut out).is_err() {
-                        break;
-                    }
-                    if writer.write_all(&out).await.is_err() {
-                        break;
-                    }
-                }
+                Some(p) = high_rx.recv() => p,
+                Some(p) = low_rx.recv() => p,
+                else => break,
+            };
+            out.clear();
+            if encode_packet(&pkt, &mut out).is_err() {
+                break;
+            }
+            if writer.write_all(&out).await.is_err() {
+                break;
             }
         }
     });
 
     // Reader loop (bounded buffer, overwrites latest frame without queuing)
     let mut last_activity = Instant::now();
+    let mut bw_window_start = Instant::now();
+    let mut bw_window_bytes: u64 = 0;
     let watchdog_interval = Duration::from_secs(15);
     let mut active_pulls: BTreeMap<u64, StreamingFileReceiver> = BTreeMap::new();
 
@@ -850,8 +874,16 @@ async fn handle_client_connection(
             res = tokio::time::timeout(watchdog_interval, reader.read_buf(&mut read_buf)) => {
                 match res {
                     Ok(Ok(0)) => break,
-                    Ok(Ok(_)) => {
+                    Ok(Ok(n_bytes)) => {
                         last_activity = Instant::now();
+                        bw_window_bytes += n_bytes as u64;
+                        let elapsed = bw_window_start.elapsed().as_secs_f32();
+                        if elapsed >= 1.0 {
+                            let kbps = (bw_window_bytes as f32 / 1024.0) / elapsed;
+                            handle.meta.write().expect("meta lock").rx_kbps = kbps;
+                            bw_window_bytes = 0;
+                            bw_window_start = Instant::now();
+                        }
                         while let Some(pkt) = try_decode_packet(&mut read_buf)? {
                             match pkt {
                                 Packet::Media(frame) => {
@@ -861,11 +893,18 @@ async fn handle_client_connection(
                                     m.frames_received += 1;
                                     m.last_seen_ms = now_ms();
                                 }
-                                Packet::Control(ControlMessage::Heartbeat { cpu_percent, mem_mb, .. }) => {
-                                    let mut m = handle.meta.write().expect("meta lock");
-                                    m.cpu_percent = cpu_percent;
-                                    m.mem_mb = mem_mb;
-                                    m.last_seen_ms = now_ms();
+                                Packet::Control(ControlMessage::Heartbeat { timestamp_ms, cpu_percent, mem_mb, rtt_ms }) => {
+                                    {
+                                        let mut m = handle.meta.write().expect("meta lock");
+                                        m.cpu_percent = cpu_percent;
+                                        m.mem_mb = mem_mb;
+                                        m.rtt_ms = rtt_ms;
+                                        m.last_seen_ms = now_ms();
+                                    }
+                                    // Echo HeartbeatPong on High-priority queue so client measures RTT & detects half-open sockets.
+                                    let _ = handle.try_send_control(ControlMessage::HeartbeatPong {
+                                        echo_timestamp_ms: timestamp_ms,
+                                    });
                                 }
                                 Packet::Control(ControlMessage::Ack { seq, ok, detail }) => {
                                     registry.emit_event(format!(
@@ -1137,6 +1176,7 @@ async fn run_mock_client(
                     timestamp_ms: now_ms(),
                     cpu_percent: cpu,
                     mem_mb: mem,
+                    rtt_ms: 1,
                 }), &mut out);
                 if writer.write_all(&out).await.is_err() {
                     break;

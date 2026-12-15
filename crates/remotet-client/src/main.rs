@@ -31,8 +31,12 @@ const MAX_CONCURRENT_PUSHES: usize = 8;
 const STALE_PUSH_TIMEOUT: Duration = Duration::from_secs(300);
 /// After 60 seconds with zero screen changes in Grid mode, slow capture down to 0.5 FPS.
 const IDLE_SLEEP_THRESHOLD: Duration = Duration::from_secs(60);
-/// Bounded outbound packet channel (prevents OOM during large Pull transfers).
-const CLIENT_OUTBOUND_CAPACITY: usize = 48;
+/// Bounded outbound high-priority channel (Heartbeat, Ack, TransferResult).
+const CLIENT_HIGH_CAPACITY: usize = 32;
+/// Bounded outbound low-priority channel (Media JPEG frames + 64 KiB Pull chunks).
+const CLIENT_LOW_CAPACITY: usize = 32;
+/// Disconnect & reconnect if manager sends no packet / HeartbeatPong for 15s (half-open detection).
+const HALF_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -170,7 +174,10 @@ async fn main() {
                 warn!("Connection error: {e}; retrying in {backoff_secs}s");
             }
         }
-        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        // Exponential backoff + randomized jitter (prevents 30-PC thundering herd on manager restart).
+        let jitter_ms = (now_ms().wrapping_mul(6364136223846793005) >> 53) % 750;
+        tokio::time::sleep(Duration::from_secs(backoff_secs) + Duration::from_millis(jitter_ms))
+            .await;
         backoff_secs = (backoff_secs * 2).min(10);
     }
 }
@@ -182,7 +189,7 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
     let tcp = TcpStream::connect(&cfg.manager_addr)
         .await
         .map_err(|e| format!("connect failed: {e}"))?;
-    let _ = tcp.set_nodelay(true);
+    remotet_net::configure_tcp_socket(&tcp);
 
     let is_pairing = pair_code.is_some();
     let pin = if is_pairing {
@@ -234,28 +241,30 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
 
     let (mut reader, mut writer) = tokio::io::split(stream);
     let session_cancel = CancellationToken::new();
-    let (pkt_tx, mut pkt_rx) = mpsc::channel::<Packet>(CLIENT_OUTBOUND_CAPACITY);
+    let (high_tx, mut high_rx) = mpsc::channel::<Packet>(CLIENT_HIGH_CAPACITY);
+    let (low_tx, mut low_rx) = mpsc::channel::<Packet>(CLIENT_LOW_CAPACITY);
 
-    // Dedicated async writer task: decouples large PullRequest file streaming from Input/Heartbeat.
+    // Priority writer task: `biased` guarantees Heartbeat/Ack never wait behind 64 KiB Pull chunks.
     let writer_cancel = session_cancel.clone();
     let writer_task = tokio::spawn(async move {
         let mut wbuf = BytesMut::with_capacity(80 * 1024);
         loop {
-            tokio::select! {
+            let pkt = tokio::select! {
+                biased;
                 _ = writer_cancel.cancelled() => break,
-                pkt = pkt_rx.recv() => {
-                    let Some(pkt) = pkt else { break; };
-                    wbuf.clear();
-                    if encode_packet(&pkt, &mut wbuf).is_err() {
-                        break;
-                    }
-                    if writer.write_all(&wbuf).await.is_err() {
-                        break;
-                    }
-                    if wbuf.capacity() > 256 * 1024 {
-                        wbuf = BytesMut::with_capacity(80 * 1024);
-                    }
-                }
+                Some(p) = high_rx.recv() => p,
+                Some(p) = low_rx.recv() => p,
+                else => break,
+            };
+            wbuf.clear();
+            if encode_packet(&pkt, &mut wbuf).is_err() {
+                break;
+            }
+            if writer.write_all(&wbuf).await.is_err() {
+                break;
+            }
+            if wbuf.capacity() > 256 * 1024 {
+                wbuf = BytesMut::with_capacity(80 * 1024);
             }
         }
     });
@@ -272,6 +281,8 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
     let mut jpeg_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
     let mut last_frame_hash: Option<u64> = None;
     let mut last_screen_change = Instant::now();
+    let mut last_manager_rx = Instant::now();
+    let mut last_rtt_ms: u16 = 0;
     let mut idle_sleep_active = false;
     let mut active_pushes: BTreeMap<u64, (StreamingFileReceiver, Instant)> = BTreeMap::new();
     let mut cpu_sampler = sysinfo::CpuSampler::default();
@@ -289,6 +300,7 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                 if n == 0 {
                     break 'session Ok(());
                 }
+                last_manager_rx = Instant::now();
                 while let Some(pkt) = match try_decode_packet(&mut read_buf) {
                     Ok(p) => p,
                     Err(e) => break 'session Err(e.to_string()),
@@ -328,6 +340,10 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                         Packet::Control(ControlMessage::AuthRejected { reason }) => {
                             break 'session Err(format!("authentication rejected by manager: {reason}"));
                         }
+                        Packet::Control(ControlMessage::HeartbeatPong { echo_timestamp_ms }) => {
+                            let rtt = now_ms().saturating_sub(echo_timestamp_ms).min(u16::MAX as u64) as u16;
+                            last_rtt_ms = rtt;
+                        }
                         Packet::Control(ControlMessage::ModeSwitch(new_mode)) => {
                             info!("Mode switched -> {new_mode:?}");
                             mode = new_mode;
@@ -366,31 +382,37 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                         }
                         Packet::Control(ControlMessage::GroupCommand(action)) => {
                             let (ack_seq, ok, detail) = handle_group_action(&action).await;
-                            let _ = pkt_tx.try_send(Packet::Control(ControlMessage::Ack {
+                            let _ = high_tx.try_send(Packet::Control(ControlMessage::Ack {
                                 seq: ack_seq,
                                 ok,
                                 detail,
                             }));
                         }
                         Packet::File(fmsg) => {
-                            handle_file_message(fmsg, &mut active_pushes, &pkt_tx, &session_cancel).await;
+                            handle_file_message(fmsg, &mut active_pushes, &high_tx, &low_tx, &session_cancel).await;
                         }
                         _ => {}
                     }
                 }
             }
             _ = hb_tick.tick() => {
+                // Half-open TCP detection: if manager hasn't responded to pings for 15s, reconnect.
+                if last_manager_rx.elapsed() > HALF_OPEN_TIMEOUT {
+                    break 'session Err("manager heartbeat timeout (half-open detected)".into());
+                }
+
                 // Evict stale incomplete file pushes to guarantee zero leaked file handles / .part files.
                 active_pushes.retain(|_, (_, last_touch)| last_touch.elapsed() < STALE_PUSH_TIMEOUT);
 
-                if pkt_tx
+                if high_tx
                     .try_send(Packet::Control(ControlMessage::Heartbeat {
                         timestamp_ms: now_ms(),
                         cpu_percent: cpu_sampler.sample_percent(),
                         mem_mb: sysinfo::system_memory_used_mb(),
+                        rtt_ms: last_rtt_ms,
                     }))
                     .is_err()
-                    && pkt_tx.is_closed()
+                    && high_tx.is_closed()
                 {
                     break 'session Err("outbound writer closed".into());
                 }
@@ -446,14 +468,15 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                     },
                     data: Bytes::copy_from_slice(&jpeg_buf),
                 };
-                // Drop frame if outbound channel is busy (e.g. during large Pull) rather than blocking.
-                let _ = pkt_tx.try_send(Packet::Media(frame));
+                // Drop frame if low-priority channel is busy rather than blocking High-priority Control.
+                let _ = low_tx.try_send(Packet::Media(frame));
             }
         }
     };
 
     session_cancel.cancel();
-    drop(pkt_tx);
+    drop(high_tx);
+    drop(low_tx);
     let _ = writer_task.await;
     session_res
 }
@@ -514,7 +537,8 @@ fn now_ms() -> u64 {
 async fn handle_file_message(
     fmsg: FileMessage,
     active_pushes: &mut BTreeMap<u64, (StreamingFileReceiver, Instant)>,
-    pkt_tx: &mpsc::Sender<Packet>,
+    high_tx: &mpsc::Sender<Packet>,
+    low_tx: &mpsc::Sender<Packet>,
     session_cancel: &CancellationToken,
 ) {
     match fmsg {
@@ -560,7 +584,7 @@ async fn handle_file_message(
                     active_pushes.insert(transfer_id, (rx, Instant::now()));
                 }
                 Err(e) => {
-                    send_file_result(transfer_id, false, e, pkt_tx).await;
+                    send_file_result(transfer_id, false, e, high_tx).await;
                 }
             }
         }
@@ -573,7 +597,7 @@ async fn handle_file_message(
                 *last_touch = Instant::now();
                 if let Err(e) = rx.write_chunk(&data) {
                     active_pushes.remove(&transfer_id);
-                    send_file_result(transfer_id, false, e, pkt_tx).await;
+                    send_file_result(transfer_id, false, e, high_tx).await;
                 }
             }
         }
@@ -591,7 +615,7 @@ async fn handle_file_message(
                                 transfer_id,
                                 true,
                                 "SHA-256 검증 완료, 자가 업데이트 재시작 중".into(),
-                                pkt_tx,
+                                high_tx,
                             )
                             .await;
                             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -610,11 +634,11 @@ async fn handle_file_message(
                                     Err(e) => detail.push_str(&format!(" (실행 실패: {e})")),
                                 }
                             }
-                            send_file_result(transfer_id, true, detail, pkt_tx).await;
+                            send_file_result(transfer_id, true, detail, high_tx).await;
                         }
                     }
                     Err(e) => {
-                        send_file_result(transfer_id, false, e, pkt_tx).await;
+                        send_file_result(transfer_id, false, e, high_tx).await;
                     }
                 }
             }
@@ -623,8 +647,9 @@ async fn handle_file_message(
             transfer_id,
             remote_path,
         } => {
-            // Stream large Pull files in a dedicated background task so Input/Heartbeat stay at 0ms latency!
-            let tx = pkt_tx.clone();
+            // Stream large Pull files on Low-priority queue so High-priority Heartbeat/Ack stay at 0ms!
+            let tx = low_tx.clone();
+            let err_tx = high_tx.clone();
             let cancel = session_cancel.child_token();
             tokio::spawn(async move {
                 let path = PathBuf::from(&remote_path);
@@ -639,11 +664,11 @@ async fn handle_file_message(
                 let (sha256_hex, total_bytes) = match hash_res {
                     Ok(Ok(v)) => v,
                     Ok(Err(e)) => {
-                        send_file_result(transfer_id, false, e, &tx).await;
+                        send_file_result(transfer_id, false, e, &err_tx).await;
                         return;
                     }
                     Err(e) => {
-                        send_file_result(transfer_id, false, e.to_string(), &tx).await;
+                        send_file_result(transfer_id, false, e.to_string(), &err_tx).await;
                         return;
                     }
                 };
@@ -662,7 +687,8 @@ async fn handle_file_message(
                 }
 
                 let Ok(mut file) = tokio::fs::File::open(&path).await else {
-                    send_file_result(transfer_id, false, "open pull file failed".into(), &tx).await;
+                    send_file_result(transfer_id, false, "open pull file failed".into(), &err_tx)
+                        .await;
                     return;
                 };
                 let mut buf = vec![0u8; FILE_CHUNK_SIZE];
@@ -685,7 +711,7 @@ async fn handle_file_message(
                             offset += n as u64;
                         }
                         Err(e) => {
-                            send_file_result(transfer_id, false, e.to_string(), &tx).await;
+                            send_file_result(transfer_id, false, e.to_string(), &err_tx).await;
                             return;
                         }
                     }
@@ -699,7 +725,7 @@ async fn handle_file_message(
             });
         }
         FileMessage::ListDirRequest { req_id, path } => {
-            let tx = pkt_tx.clone();
+            let tx = high_tx.clone();
             tokio::spawn(async move {
                 let target = if path.trim().is_empty() {
                     default_receive_dir()
