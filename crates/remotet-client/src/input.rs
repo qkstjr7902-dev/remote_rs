@@ -17,6 +17,8 @@ mod win32_input {
     pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 
     pub const KEYEVENTF_KEYUP: u32 = 0x0002;
+    pub const CF_UNICODETEXT: u32 = 13;
+    pub const GMEM_MOVEABLE: u32 = 0x0002;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -63,6 +65,44 @@ mod win32_input {
     #[link(name = "user32")]
     extern "system" {
         pub fn SendInput(c_inputs: u32, p_inputs: *const INPUT, cb_size: i32) -> u32;
+        pub fn OpenClipboard(h_wnd_new_owner: isize) -> i32;
+        pub fn EmptyClipboard() -> i32;
+        pub fn SetClipboardData(u_format: u32, h_mem: isize) -> isize;
+        pub fn CloseClipboard() -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> isize;
+        pub fn GlobalLock(h_mem: isize) -> *mut u8;
+        pub fn GlobalUnlock(h_mem: isize) -> i32;
+        pub fn GlobalFree(h_mem: isize) -> isize;
+    }
+
+    pub fn set_clipboard_text(text: &str) {
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+        let byte_len = wide.len() * 2;
+        unsafe {
+            if OpenClipboard(0) == 0 {
+                return;
+            }
+            EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem != 0 {
+                let ptr = GlobalLock(hmem);
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), ptr, byte_len);
+                    GlobalUnlock(hmem);
+                    if SetClipboardData(CF_UNICODETEXT, hmem) == 0 {
+                        GlobalFree(hmem);
+                    }
+                } else {
+                    GlobalFree(hmem);
+                }
+            }
+            CloseClipboard();
+        }
     }
 }
 
@@ -133,7 +173,10 @@ pub fn inject_input(event: &InputEvent) {
                 },
             },
         },
-        InputEvent::ClipboardText(_) => return,
+        InputEvent::ClipboardText(text) => {
+            set_clipboard_text(text);
+            return;
+        }
     };
 
     unsafe {

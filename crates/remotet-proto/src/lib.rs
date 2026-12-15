@@ -12,7 +12,10 @@ pub const FRAME_HEADER_LEN: usize = 8;
 /// Hard cap on a single frame payload (4 MiB) to prevent OOM from malformed packets.
 pub const MAX_FRAME_PAYLOAD_LEN: usize = 4 * 1024 * 1024;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Streaming chunk size for file transfers (64 KiB keeps RAM flat across 30+ parallel transfers).
+pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
+
+pub const PROTOCOL_VERSION: u16 = 2;
 
 #[derive(Debug, Error)]
 pub enum ProtoError {
@@ -150,10 +153,74 @@ pub struct MediaFrame {
     pub data: Bytes,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirEntryInfo {
+    pub name: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+/// Streaming file transfer & remote update messages carried on `Channel::File`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FileMessage {
+    /// Manager -> Client: begin pushing a file in 64 KiB chunks.
+    PushStart {
+        transfer_id: u64,
+        file_name: String,
+        dest_dir: String,
+        total_bytes: u64,
+        sha256_hex: String,
+        run_after_save: bool,
+        is_self_update: bool,
+    },
+    /// Bidirectional 64 KiB data chunk.
+    Chunk {
+        transfer_id: u64,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    /// Sender -> Receiver: all chunks sent; receiver verifies SHA-256 and commits atomically.
+    Finish {
+        transfer_id: u64,
+        sha256_hex: String,
+    },
+    /// Manager -> Client: request to download a remote file.
+    PullRequest {
+        transfer_id: u64,
+        remote_path: String,
+    },
+    /// Client -> Manager: metadata before streaming Pull chunks.
+    PullMeta {
+        transfer_id: u64,
+        file_name: String,
+        total_bytes: u64,
+        sha256_hex: String,
+    },
+    /// Manager -> Client: list directory entries for remote file browser.
+    ListDirRequest {
+        req_id: u64,
+        path: String,
+    },
+    /// Client -> Manager: directory listing response.
+    ListDirResponse {
+        req_id: u64,
+        path: String,
+        entries: Vec<DirEntryInfo>,
+        error: Option<String>,
+    },
+    /// Final transfer status (success / SHA-256 mismatch / error).
+    TransferResult {
+        transfer_id: u64,
+        ok: bool,
+        detail: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub enum Packet {
     Control(ControlMessage),
     Media(MediaFrame),
+    File(FileMessage),
 }
 
 /// Encode a `Packet` into a framed `BytesMut` buffer.
@@ -185,6 +252,18 @@ pub fn encode_packet(packet: &Packet, dst: &mut BytesMut) -> Result<(), ProtoErr
             dst.put_u16_le(meta_bytes.len() as u16);
             dst.extend_from_slice(&meta_bytes);
             dst.extend_from_slice(&frame.data);
+        }
+        Packet::File(fmsg) => {
+            let payload = postcard::to_stdvec(fmsg)?;
+            if payload.len() > MAX_FRAME_PAYLOAD_LEN {
+                return Err(ProtoError::PayloadTooLarge(payload.len()));
+            }
+            dst.reserve(FRAME_HEADER_LEN + payload.len());
+            dst.put_u8(Channel::File as u8);
+            dst.put_u8(0);
+            dst.put_u16_le(1);
+            dst.put_u32_le(payload.len() as u32);
+            dst.extend_from_slice(&payload);
         }
     }
     Ok(())
@@ -236,7 +315,10 @@ pub fn try_decode_packet(src: &mut BytesMut) -> Result<Option<Packet>, ProtoErro
                 data: payload,
             })))
         }
-        Channel::File => Err(ProtoError::UnknownChannel(channel as u8)),
+        Channel::File => {
+            let fmsg: FileMessage = postcard::from_bytes(&payload)?;
+            Ok(Some(Packet::File(fmsg)))
+        }
     }
 }
 

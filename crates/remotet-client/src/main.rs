@@ -1,17 +1,20 @@
 mod capture;
 mod input;
+mod setup_gui;
 mod sysinfo;
 
 use bytes::{Bytes, BytesMut};
 use capture::{ScreenCapturer, Win32ScreenCapturer};
 use mimalloc::MiMalloc;
+use remotet_net::file_ops::{file_sha256_and_size, StreamingFileReceiver};
 use remotet_proto::{
-    encode_packet, try_decode_packet, ControlMessage, GroupAction, MediaFrame, MediaFrameMeta,
-    Packet, PixelFormat, StreamMode, PROTOCOL_VERSION,
+    encode_packet, try_decode_packet, ControlMessage, DirEntryInfo, FileMessage, GroupAction,
+    MediaFrame, MediaFrameMeta, Packet, PixelFormat, StreamMode, FILE_CHUNK_SIZE, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -60,7 +63,7 @@ fn save_config(cfg: &ClientConfig) {
     }
 }
 
-fn load_config() -> (ClientConfig, Option<String>) {
+fn load_config() -> (ClientConfig, Option<String>, bool) {
     let cfg_path = config_path();
     let mut cfg = fs::read_to_string(&cfg_path)
         .ok()
@@ -71,28 +74,63 @@ fn load_config() -> (ClientConfig, Option<String>) {
             def
         });
 
-    // CLI overrides: --manager host:port --name PC01 --group "그룹 A" --pair 482-917 --cert-fp SHA256
+    // CLI overrides: --manager host:port --name PC01 --group "그룹 A" --pair 482-917 --cert-fp SHA256 --setup
     let args: Vec<String> = std::env::args().collect();
     let mut pair_code: Option<String> = None;
+    let mut force_setup = false;
     let mut i = 1;
-    while i + 1 < args.len() {
-        match args[i].as_str() {
-            "--manager" => cfg.manager_addr = args[i + 1].clone(),
-            "--name" => cfg.display_name = args[i + 1].clone(),
-            "--group" => cfg.group_name = args[i + 1].clone(),
-            "--pair" => pair_code = Some(args[i + 1].clone()),
-            "--cert-fp" => cfg.pinned_cert_sha256 = Some(args[i + 1].clone()),
-            _ => {}
+    while i < args.len() {
+        if args[i] == "--setup" {
+            force_setup = true;
+            i += 1;
+            continue;
         }
-        i += 2;
+        if i + 1 < args.len() {
+            match args[i].as_str() {
+                "--manager" => cfg.manager_addr = args[i + 1].clone(),
+                "--name" => cfg.display_name = args[i + 1].clone(),
+                "--group" => cfg.group_name = args[i + 1].clone(),
+                "--pair" => pair_code = Some(args[i + 1].clone()),
+                "--cert-fp" => cfg.pinned_cert_sha256 = Some(args[i + 1].clone()),
+                _ => {}
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
     }
-    (cfg, pair_code)
+    (cfg, pair_code, force_setup)
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     tracing_subscriber::fmt().with_env_filter("info").init();
-    let (mut cfg, mut pair_code) = load_config();
+    let (mut cfg, mut pair_code, force_setup) = load_config();
+
+    if force_setup || (pair_code.is_none() && cfg.encrypted_token_hex.is_none()) {
+        if let Some(res) =
+            setup_gui::show_pairing_dialog(&cfg.manager_addr, &cfg.display_name, &cfg.group_name)
+        {
+            cfg.manager_addr = res.manager_addr;
+            if !res.display_name.is_empty() {
+                cfg.display_name = res.display_name;
+            }
+            if !res.group_name.is_empty() {
+                cfg.group_name = res.group_name;
+            }
+            pair_code = Some(res.pairing_code);
+            save_config(&cfg);
+            if let Err(e) = setup_gui::set_autostart(res.enable_autostart) {
+                warn!("Auto-start registration warning: {e}");
+            } else {
+                info!("Windows auto-start set to {}", res.enable_autostart);
+            }
+        } else if cfg.encrypted_token_hex.is_none() {
+            info!("Pairing cancelled by user; exiting.");
+            return;
+        }
+    }
+
     info!(
         "RemoteT Rust Client starting: name={}, manager={}, paired={}",
         cfg.display_name,
@@ -191,6 +229,7 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
     let mut pixel_buf: Vec<u8> = Vec::with_capacity(960 * 540 * 4);
     let mut jpeg_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut last_frame_hash: Option<u64> = None;
+    let mut active_pushes: BTreeMap<u64, StreamingFileReceiver> = BTreeMap::new();
     let mut frame_tick = make_frame_interval(mode);
     let mut hb_tick = tokio::time::interval(Duration::from_secs(5));
     hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -252,6 +291,9 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                                 detail,
                             }), &mut out).map_err(|e| e.to_string())?;
                             writer.write_all(&out).await.map_err(|e| e.to_string())?;
+                        }
+                        Packet::File(fmsg) => {
+                            handle_file_message(fmsg, &mut active_pushes, &mut out, &mut writer).await?;
                         }
                         _ => {}
                     }
@@ -361,4 +403,263 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+async fn handle_file_message<W: AsyncWriteExt + Unpin>(
+    fmsg: FileMessage,
+    active_pushes: &mut BTreeMap<u64, StreamingFileReceiver>,
+    out: &mut BytesMut,
+    writer: &mut W,
+) -> Result<(), String> {
+    match fmsg {
+        FileMessage::PushStart {
+            transfer_id,
+            file_name,
+            dest_dir,
+            total_bytes,
+            sha256_hex,
+            run_after_save,
+            is_self_update,
+        } => {
+            let target_dir = if is_self_update {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .unwrap_or_else(|| PathBuf::from("."))
+            } else if dest_dir.trim().is_empty() {
+                default_receive_dir()
+            } else {
+                PathBuf::from(dest_dir)
+            };
+            let save_name = if is_self_update {
+                "remotet-client.new.exe".to_string()
+            } else {
+                file_name
+            };
+            match StreamingFileReceiver::start(
+                transfer_id,
+                &target_dir,
+                &save_name,
+                total_bytes,
+                sha256_hex,
+                run_after_save,
+                is_self_update,
+            ) {
+                Ok(rx) => {
+                    active_pushes.insert(transfer_id, rx);
+                }
+                Err(e) => {
+                    send_file_result(transfer_id, false, e, out, writer).await?;
+                }
+            }
+        }
+        FileMessage::Chunk {
+            transfer_id,
+            data,
+            ..
+        } => {
+            if let Some(rx) = active_pushes.get_mut(&transfer_id) {
+                if let Err(e) = rx.write_chunk(&data) {
+                    active_pushes.remove(&transfer_id);
+                    send_file_result(transfer_id, false, e, out, writer).await?;
+                }
+            }
+        }
+        FileMessage::Finish {
+            transfer_id,
+            sha256_hex,
+        } => {
+            if let Some(rx) = active_pushes.remove(&transfer_id) {
+                let run_after = rx.run_after_save;
+                let self_update = rx.is_self_update;
+                match rx.finish(&sha256_hex) {
+                    Ok(saved_path) => {
+                        if self_update {
+                            send_file_result(
+                                transfer_id,
+                                true,
+                                "SHA-256 검증 완료, 자가 업데이트 재시작 중".into(),
+                                out,
+                                writer,
+                            )
+                            .await?;
+                            if let Err(e) = trigger_self_update(&saved_path) {
+                                warn!("Self-update launch failed: {e}");
+                            } else {
+                                std::process::exit(0);
+                            }
+                        } else {
+                            let mut detail = format!("저장됨: {}", saved_path.display());
+                            if run_after {
+                                match Command::new(&saved_path).spawn() {
+                                    Ok(c) => {
+                                        detail.push_str(&format!(" (실행 pid={:?})", c.id()))
+                                    }
+                                    Err(e) => detail.push_str(&format!(" (실행 실패: {e})")),
+                                }
+                            }
+                            send_file_result(transfer_id, true, detail, out, writer).await?;
+                        }
+                    }
+                    Err(e) => {
+                        send_file_result(transfer_id, false, e, out, writer).await?;
+                    }
+                }
+            }
+        }
+        FileMessage::PullRequest {
+            transfer_id,
+            remote_path,
+        } => {
+            let path = PathBuf::from(&remote_path);
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file.bin")
+                .to_string();
+            let path_for_hash = path.clone();
+            let hash_res =
+                tokio::task::spawn_blocking(move || file_sha256_and_size(&path_for_hash)).await;
+            let (sha256_hex, total_bytes) = match hash_res {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    send_file_result(transfer_id, false, e, out, writer).await?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    send_file_result(transfer_id, false, e.to_string(), out, writer).await?;
+                    return Ok(());
+                }
+            };
+
+            out.clear();
+            encode_packet(
+                &Packet::File(FileMessage::PullMeta {
+                    transfer_id,
+                    file_name,
+                    total_bytes,
+                    sha256_hex: sha256_hex.clone(),
+                }),
+                out,
+            )
+            .map_err(|e| e.to_string())?;
+            writer.write_all(out).await.map_err(|e| e.to_string())?;
+
+            let mut file = tokio::fs::File::open(&path)
+                .await
+                .map_err(|e| format!("open pull file: {e}"))?;
+            let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+            let mut offset: u64 = 0;
+            loop {
+                let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                out.clear();
+                encode_packet(
+                    &Packet::File(FileMessage::Chunk {
+                        transfer_id,
+                        offset,
+                        data: buf[..n].to_vec(),
+                    }),
+                    out,
+                )
+                .map_err(|e| e.to_string())?;
+                writer.write_all(out).await.map_err(|e| e.to_string())?;
+                offset += n as u64;
+            }
+            out.clear();
+            encode_packet(
+                &Packet::File(FileMessage::Finish {
+                    transfer_id,
+                    sha256_hex,
+                }),
+                out,
+            )
+            .map_err(|e| e.to_string())?;
+            writer.write_all(out).await.map_err(|e| e.to_string())?;
+        }
+        FileMessage::ListDirRequest { req_id, path } => {
+            let target = if path.trim().is_empty() {
+                default_receive_dir()
+            } else {
+                PathBuf::from(&path)
+            };
+            let display_path = target.to_string_lossy().to_string();
+            let (entries, error) = match fs::read_dir(&target) {
+                Ok(rd) => {
+                    let mut list = Vec::new();
+                    for entry in rd.flatten().take(200) {
+                        if let Ok(meta) = entry.metadata() {
+                            list.push(DirEntryInfo {
+                                name: entry.file_name().to_string_lossy().to_string(),
+                                is_dir: meta.is_dir(),
+                                size_bytes: meta.len(),
+                            });
+                        }
+                    }
+                    list.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+                    (list, None)
+                }
+                Err(e) => (Vec::new(), Some(e.to_string())),
+            };
+            out.clear();
+            encode_packet(
+                &Packet::File(FileMessage::ListDirResponse {
+                    req_id,
+                    path: display_path,
+                    entries,
+                    error,
+                }),
+                out,
+            )
+            .map_err(|e| e.to_string())?;
+            writer.write_all(out).await.map_err(|e| e.to_string())?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn send_file_result<W: AsyncWriteExt + Unpin>(
+    transfer_id: u64,
+    ok: bool,
+    detail: String,
+    out: &mut BytesMut,
+    writer: &mut W,
+) -> Result<(), String> {
+    out.clear();
+    encode_packet(
+        &Packet::File(FileMessage::TransferResult {
+            transfer_id,
+            ok,
+            detail,
+        }),
+        out,
+    )
+    .map_err(|e| e.to_string())?;
+    writer.write_all(out).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn default_receive_dir() -> PathBuf {
+    let base = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
+    PathBuf::from(base)
+        .join("Downloads")
+        .join("RemoteT_Received")
+}
+
+fn trigger_self_update(new_exe: &Path) -> Result<(), String> {
+    let cur_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let script = format!(
+        "ping 127.0.0.1 -n 2 > nul & move /Y \"{}\" \"{}\" & start \"\" \"{}\"",
+        new_exe.display(),
+        cur_exe.display(),
+        cur_exe.display()
+    );
+    std::process::Command::new("cmd")
+        .args(["/C", &script])
+        .spawn()
+        .map_err(|e| format!("spawn updater: {e}"))?;
+    Ok(())
 }

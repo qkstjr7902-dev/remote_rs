@@ -1,3 +1,4 @@
+mod keymap;
 mod mem;
 
 use eframe::egui;
@@ -11,6 +12,7 @@ use remotet_storage::{
     ConfigStore, DeviceRegistryStore, LogRingBuffer, ManagerConfig, DEFAULT_LOG_RING_CAPACITY,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -47,11 +49,26 @@ struct RemoteTMgrApp {
     selected_group: String,
     selected_sessions: BTreeSet<u64>,
     open_viewports: BTreeSet<u64>,
+    pending_tile_rects: BTreeMap<u64, (egui::Pos2, egui::Vec2)>,
     textures: BTreeMap<u64, TextureSlot>,
 
     group_cmd_path: String,
     cmd_seq: AtomicU64,
     global_paused: bool,
+    auto_paused_by_minimize: bool,
+
+    // Multi-control mirroring + clipboard
+    multi_control_mirror: bool,
+    clipboard_draft: String,
+
+    // File transfer & remote update UI
+    show_file_window: bool,
+    push_local_path: String,
+    push_dest_dir: String,
+    push_run_after: bool,
+    pull_target_session: Option<u64>,
+    pull_remote_dir: String,
+    pull_remote_file: String,
 
     last_mem_check: Instant,
     working_set_mib: f64,
@@ -135,10 +152,21 @@ impl RemoteTMgrApp {
             selected_group: "전체".to_string(),
             selected_sessions: BTreeSet::new(),
             open_viewports: BTreeSet::new(),
+            pending_tile_rects: BTreeMap::new(),
             textures: BTreeMap::new(),
             group_cmd_path: "notepad.exe".to_string(),
             cmd_seq: AtomicU64::new(1),
             global_paused: false,
+            auto_paused_by_minimize: false,
+            multi_control_mirror: false,
+            clipboard_draft: String::new(),
+            show_file_window: false,
+            push_local_path: String::new(),
+            push_dest_dir: String::new(),
+            push_run_after: false,
+            pull_target_session: None,
+            pull_remote_dir: String::new(),
+            pull_remote_file: String::new(),
             last_mem_check: Instant::now(),
             working_set_mib: mem::process_working_set_mib(),
         }
@@ -258,6 +286,48 @@ impl RemoteTMgrApp {
         }
     }
 
+    fn tile_open_viewports(&mut self, cols: usize) {
+        let ids: Vec<u64> = self.open_viewports.iter().copied().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let cols = cols.max(1);
+        let tile_w = 620.0_f32;
+        let tile_h = 390.0_f32;
+        let margin = 24.0_f32;
+        for (idx, sid) in ids.into_iter().enumerate() {
+            let col = (idx % cols) as f32;
+            let row = (idx / cols) as f32;
+            let pos = egui::pos2(margin + col * (tile_w + 12.0), margin + row * (tile_h + 36.0));
+            self.pending_tile_rects
+                .insert(sid, (pos, egui::vec2(tile_w, tile_h)));
+        }
+        self.logs.push(format!(
+            "1:1 제어 창 {}개 자동 정렬 ({}열)",
+            self.open_viewports.len(),
+            cols
+        ));
+    }
+
+    fn dispatch_input_event(&self, primary_sid: u64, ev: InputEvent) {
+        if self.multi_control_mirror && !self.selected_sessions.is_empty() {
+            let mut targets: BTreeSet<u64> = self.selected_sessions.clone();
+            targets.insert(primary_sid);
+            let ids: Vec<u64> = targets.into_iter().collect();
+            let delay = if self.config.group_random_delay_enabled {
+                Some(self.config.group_random_delay_max_ms)
+            } else {
+                None
+            };
+            let reg = self.registry.clone();
+            self.rt.spawn(async move {
+                reg.broadcast_input(ids, ev, delay);
+            });
+        } else {
+            let _ = self.registry.send_input(primary_sid, ev);
+        }
+    }
+
     fn close_1to1(&mut self, session_id: u64) {
         self.open_viewports.remove(&session_id);
         if let Some(h) = self.registry.get(session_id) {
@@ -291,10 +361,51 @@ impl eframe::App for RemoteTMgrApp {
             self.last_mem_check = Instant::now();
         }
 
+        // Minimized auto-pause (power-saving 24/7 mode: 0 bytes/s when minimized)
+        let is_minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+        if self.config.pause_when_minimized && !self.global_paused {
+            if is_minimized && !self.auto_paused_by_minimize {
+                self.auto_paused_by_minimize = true;
+                self.registry.set_all_modes(StreamMode::Paused);
+                self.logs.push("창 최소화 감지 -> 전체 수신 자동 절전(Paused)");
+            } else if !is_minimized && self.auto_paused_by_minimize {
+                self.auto_paused_by_minimize = false;
+                self.apply_grid_mode_to_idle_sessions();
+                self.logs.push("창 복원 -> 그리드 수신 재개");
+            }
+        }
+
+        // Drag & Drop local file onto manager window -> open File Transfer panel pre-filled
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if let Some(first) = dropped.first() {
+            self.push_local_path = first.to_string_lossy().to_string();
+            self.show_file_window = true;
+            self.logs.push(format!("드래그&드롭 파일 선택: {}", self.push_local_path));
+        }
+
+        // Global shortcut Ctrl+M -> auto-tile open 1:1 windows
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::M)) {
+            self.tile_open_viewports(2);
+        }
+
         let handles = self.registry.list_handles();
         let snapshots: Vec<(remotet_net::SessionSnapshot, Arc<remotet_net::SessionHandle>)> =
             handles.into_iter().map(|h| (h.snapshot(), h)).collect();
         let active_ids: BTreeSet<u64> = snapshots.iter().map(|(s, _)| s.session_id).collect();
+        let online_device_ids: BTreeSet<String> =
+            snapshots.iter().map(|(s, _)| s.device_id.clone()).collect();
+        let paired_devices = self.devices.list_devices();
+        let offline_devices: Vec<_> = paired_devices
+            .iter()
+            .filter(|d| !d.revoked && !online_device_ids.contains(&d.device_id))
+            .cloned()
+            .collect();
         self.prune_stale_textures(&active_ids);
 
         // Update GPU textures only for sessions that have a newer frame.
@@ -316,6 +427,22 @@ impl eframe::App for RemoteTMgrApp {
                         self.logs.push(format!("페어링 코드 발급: {code} (10분 유효)"));
                     }
                     self.show_pairing_window = true;
+                }
+
+                if ui.button("📁 파일 전송/업데이트").clicked() {
+                    self.show_file_window = !self.show_file_window;
+                }
+
+                if !self.open_viewports.is_empty() && ui.button("⊞ 1:1 창 정렬 (Ctrl+M)").clicked() {
+                    let cols = if self.open_viewports.len() >= 5 { 3 } else { 2 };
+                    self.tile_open_viewports(cols);
+                }
+
+                if !offline_devices.is_empty() {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 100, 100),
+                        format!("⚠ 오프라인 {}대", offline_devices.len()),
+                    );
                 }
 
                 let sim_label = if self.sim_cancel.is_some() {
@@ -488,16 +615,26 @@ impl eframe::App for RemoteTMgrApp {
                 }
 
                 ui.separator();
-                let paired = self.devices.list_devices();
-                ui.heading(format!("등록된 PC ({})", paired.len()));
+                ui.heading(format!(
+                    "등록된 PC ({}, 오프라인 {})",
+                    paired_devices.len(),
+                    offline_devices.len()
+                ));
                 egui::ScrollArea::vertical()
                     .id_salt("paired_devices_scroll")
                     .max_height(220.0)
                     .show(ui, |ui| {
-                        for dev in paired {
+                        for dev in &paired_devices {
+                            let is_online = online_device_ids.contains(&dev.device_id);
                             ui.horizontal(|ui| {
-                                let status = if dev.revoked { "🚫" } else { "✅" };
-                                ui.label(format!("{status} {}", dev.display_name));
+                                let (status, color) = if dev.revoked {
+                                    ("🚫", egui::Color32::GRAY)
+                                } else if is_online {
+                                    ("🟢", egui::Color32::from_rgb(110, 230, 130))
+                                } else {
+                                    ("🔴", egui::Color32::from_rgb(255, 105, 105))
+                                };
+                                ui.colored_label(color, format!("{status} {}", dev.display_name));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -681,9 +818,205 @@ impl eframe::App for RemoteTMgrApp {
             self.show_pairing_window = open;
         }
 
-        // Independent 1:1 Control Viewports (multi-window)
+        if self.show_file_window {
+            let mut open = self.show_file_window;
+            egui::Window::new("📁 파일 보내기 / 받기 / 원격 업데이트 (64KB 스트리밍 + SHA-256)")
+                .open(&mut open)
+                .default_width(560.0)
+                .show(ctx, |ui| {
+                    ui.heading("1) 파일 일괄 보내기 (드래그&드롭 지원)");
+                    ui.horizontal(|ui| {
+                        ui.label("로컬 파일:");
+                        ui.text_edit_singleline(&mut self.push_local_path);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("대상 폴더 (비우면 Downloads\\RemoteT_Received):");
+                        ui.text_edit_singleline(&mut self.push_dest_dir);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.push_run_after, "전송 후 자동 실행");
+                        let target_count = self.selected_sessions.len();
+                        if ui
+                            .button(format!("📤 선택 PC 일괄 보내기 ({target_count}대)"))
+                            .clicked()
+                            && !self.push_local_path.trim().is_empty()
+                            && target_count > 0
+                        {
+                            let ids: Vec<u64> = self.selected_sessions.iter().copied().collect();
+                            let local = PathBuf::from(self.push_local_path.trim());
+                            let dest = self.push_dest_dir.trim().to_string();
+                            let run_after = self.push_run_after;
+                            let reg = self.registry.clone();
+                            self.rt.spawn(async move {
+                                reg.push_file_to_sessions(ids, local, dest, run_after, false);
+                            });
+                        }
+                        if ui
+                            .button(format!("🔄 선택 PC 원격 업데이트 ({target_count}대)"))
+                            .clicked()
+                            && !self.push_local_path.trim().is_empty()
+                            && target_count > 0
+                        {
+                            let ids: Vec<u64> = self.selected_sessions.iter().copied().collect();
+                            let local = PathBuf::from(self.push_local_path.trim());
+                            let reg = self.registry.clone();
+                            self.rt.spawn(async move {
+                                reg.push_file_to_sessions(ids, local, String::new(), false, true);
+                            });
+                        }
+                    });
+
+                    ui.separator();
+                    ui.heading("2) 원격 파일 받기 & 폴더 탐색");
+                    let cur_target = self
+                        .pull_target_session
+                        .filter(|id| active_ids.contains(id))
+                        .or_else(|| self.selected_sessions.iter().next().copied())
+                        .or_else(|| snapshots.first().map(|(s, _)| s.session_id));
+                    self.pull_target_session = cur_target;
+
+                    ui.horizontal(|ui| {
+                        ui.label("대상 PC:");
+                        egui::ComboBox::from_id_salt("pull_target_combo")
+                            .selected_text(
+                                cur_target
+                                    .and_then(|id| {
+                                        snapshots
+                                            .iter()
+                                            .find(|(s, _)| s.session_id == id)
+                                            .map(|(s, _)| s.display_name.clone())
+                                    })
+                                    .unwrap_or_else(|| "없음".into()),
+                            )
+                            .show_ui(ui, |ui| {
+                                for (s, _) in &snapshots {
+                                    ui.selectable_value(
+                                        &mut self.pull_target_session,
+                                        Some(s.session_id),
+                                        &s.display_name,
+                                    );
+                                }
+                            });
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("원격 폴더:");
+                        ui.text_edit_singleline(&mut self.pull_remote_dir);
+                        if ui.button("📂 탐색").clicked() {
+                            if let Some(sid) = self.pull_target_session {
+                                let reg = self.registry.clone();
+                                let p = self.pull_remote_dir.clone();
+                                self.rt.spawn(async move {
+                                    reg.request_list_dir(sid, p);
+                                });
+                            }
+                        }
+                    });
+
+                    if let Some(listing) = self.registry.latest_dir() {
+                        if let Some(err) = &listing.error {
+                            ui.colored_label(egui::Color32::LIGHT_RED, format!("오류: {err}"));
+                        } else {
+                            ui.small(format!("경로: {}", listing.path));
+                            egui::ScrollArea::vertical()
+                                .id_salt("remote_dir_scroll")
+                                .max_height(130.0)
+                                .show(ui, |ui| {
+                                    for entry in &listing.entries {
+                                        ui.horizontal(|ui| {
+                                            if entry.is_dir {
+                                                if ui
+                                                    .small_button(format!("📁 {}", entry.name))
+                                                    .clicked()
+                                                {
+                                                    let next = PathBuf::from(&listing.path)
+                                                        .join(&entry.name)
+                                                        .to_string_lossy()
+                                                        .to_string();
+                                                    self.pull_remote_dir = next.clone();
+                                                    let reg = self.registry.clone();
+                                                    let sid = listing.session_id;
+                                                    self.rt.spawn(async move {
+                                                        reg.request_list_dir(sid, next);
+                                                    });
+                                                }
+                                            } else {
+                                                ui.label(format!(
+                                                    "📄 {} ({:.1} KB)",
+                                                    entry.name,
+                                                    entry.size_bytes as f64 / 1024.0
+                                                ));
+                                                if ui.small_button("⬇ 받기").clicked() {
+                                                    let full = PathBuf::from(&listing.path)
+                                                        .join(&entry.name)
+                                                        .to_string_lossy()
+                                                        .to_string();
+                                                    let reg = self.registry.clone();
+                                                    let sid = listing.session_id;
+                                                    self.rt.spawn(async move {
+                                                        reg.request_pull_file(sid, full);
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                        }
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label("직접 경로 받기:");
+                        ui.text_edit_singleline(&mut self.pull_remote_file);
+                        if ui.button("⬇ 받기").clicked() && !self.pull_remote_file.trim().is_empty()
+                        {
+                            if let Some(sid) = self.pull_target_session {
+                                let reg = self.registry.clone();
+                                let full = self.pull_remote_file.trim().to_string();
+                                self.rt.spawn(async move {
+                                    reg.request_pull_file(sid, full);
+                                });
+                            }
+                        }
+                    });
+
+                    ui.separator();
+                    ui.heading("전송 현황");
+                    egui::ScrollArea::vertical()
+                        .id_salt("transfers_scroll")
+                        .max_height(120.0)
+                        .show(ui, |ui| {
+                            let transfers = self.registry.list_transfers();
+                            if transfers.is_empty() {
+                                ui.small("진행 중이거나 최근 완료된 파일 전송이 없습니다.");
+                            }
+                            for t in transfers.iter().rev() {
+                                let dir_tag = if t.is_upload { "📤" } else { "📥" };
+                                let frac = if t.total_bytes > 0 {
+                                    (t.bytes_done as f32 / t.total_bytes as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(format!(
+                                        "{dir_tag} [{}] {} - {}",
+                                        t.display_name, t.file_name, t.status
+                                    ));
+                                });
+                                ui.add(egui::ProgressBar::new(frac).text(format!(
+                                    "{:.1} / {:.1} KB",
+                                    t.bytes_done as f64 / 1024.0,
+                                    t.total_bytes as f64 / 1024.0
+                                )));
+                            }
+                        });
+                });
+            self.show_file_window = open;
+        }
+
+        // Independent 1:1 Control Viewports (multi-window with keyboard, clipboard & multi-control)
         let open_ids: Vec<u64> = self.open_viewports.iter().copied().collect();
         let mut to_close: Vec<u64> = Vec::new();
+        let mut pending_inputs: Vec<(u64, InputEvent)> = Vec::new();
         for sid in open_ids {
             let Some(handle) = self.registry.get(sid) else {
                 to_close.push(sid);
@@ -693,7 +1026,10 @@ impl eframe::App for RemoteTMgrApp {
             let tex_id = self.textures.get(&sid).map(|s| s.handle.id());
             let vp_id = egui::ViewportId::from_hash_of(format!("control_1to1_{sid}"));
             let title = format!("1:1 제어 - {} ({})", snap.display_name, snap.peer_addr);
-            let reg = self.registry.clone();
+            let tile_rect = self.pending_tile_rects.remove(&sid);
+            let mut mirror_flag = self.multi_control_mirror;
+            let mut clip_draft = self.clipboard_draft.clone();
+            let selected_count = self.selected_sessions.len();
 
             ctx.show_viewport_immediate(
                 vp_id,
@@ -701,11 +1037,15 @@ impl eframe::App for RemoteTMgrApp {
                     .with_title(title)
                     .with_inner_size([960.0, 580.0]),
                 |vctx, _class| {
+                    if let Some((pos, size)) = tile_rect {
+                        vctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                        vctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                    }
                     if vctx.input(|i| i.viewport().close_requested()) {
                         to_close.push(sid);
                     }
                     egui::CentralPanel::default().show(vctx, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(format!(
                                 "세션 #{} | {}x{} | 프레임: {}",
                                 snap.session_id,
@@ -713,8 +1053,53 @@ impl eframe::App for RemoteTMgrApp {
                                 snap.screen_height,
                                 snap.frames_received
                             ));
+                            ui.separator();
+                            ui.checkbox(
+                                &mut mirror_flag,
+                                format!("멀티 컨트롤 미러링 (+{}대)", selected_count),
+                            );
+                            ui.separator();
+                            ui.add(
+                                egui::TextEdit::singleline(&mut clip_draft)
+                                    .hint_text("클립보드 텍스트 입력...")
+                                    .desired_width(160.0),
+                            );
+                            if ui.button("📋 클립보드 전송").clicked() && !clip_draft.is_empty() {
+                                pending_inputs
+                                    .push((sid, InputEvent::ClipboardText(clip_draft.clone())));
+                            }
                         });
                         ui.separator();
+
+                        // Capture keyboard & paste events when text input is not focused
+                        let wants_kb = vctx.wants_keyboard_input();
+                        if !wants_kb {
+                            vctx.input(|i| {
+                                for ev in &i.events {
+                                    match ev {
+                                        egui::Event::Key { key, pressed, .. } => {
+                                            if let Some(vk) = keymap::egui_key_to_vk(*key) {
+                                                pending_inputs.push((
+                                                    sid,
+                                                    InputEvent::Key {
+                                                        vk_code: vk,
+                                                        pressed: *pressed,
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                        egui::Event::Paste(text) if !text.is_empty() => {
+                                            pending_inputs.push((
+                                                sid,
+                                                InputEvent::ClipboardText(text.clone()),
+                                            ));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            });
+                        }
+
                         if let Some(tid) = tex_id {
                             let avail = ui.available_size();
                             let resp = ui.add(
@@ -729,36 +1114,36 @@ impl eframe::App for RemoteTMgrApp {
                                     * 65535.0) as u16;
                                 if resp.clicked() || resp.secondary_clicked() {
                                     let btn = if resp.secondary_clicked() { 1 } else { 0 };
-                                    let _ = reg.send_input(
+                                    pending_inputs.push((
                                         sid,
                                         InputEvent::MouseMove {
                                             norm_x: nx,
                                             norm_y: ny,
                                         },
-                                    );
-                                    let _ = reg.send_input(
+                                    ));
+                                    pending_inputs.push((
                                         sid,
                                         InputEvent::MouseButton {
                                             button: btn,
                                             pressed: true,
                                         },
-                                    );
-                                    let _ = reg.send_input(
+                                    ));
+                                    pending_inputs.push((
                                         sid,
                                         InputEvent::MouseButton {
                                             button: btn,
                                             pressed: false,
                                         },
-                                    );
+                                    ));
                                 }
                                 let scroll_y = vctx.input(|i| i.smooth_scroll_delta.y);
                                 if scroll_y.abs() > 0.5 {
-                                    let _ = reg.send_input(
+                                    pending_inputs.push((
                                         sid,
                                         InputEvent::MouseWheel {
                                             delta_y: (scroll_y * 3.0) as i16,
                                         },
-                                    );
+                                    ));
                                 }
                             }
                         } else {
@@ -767,6 +1152,11 @@ impl eframe::App for RemoteTMgrApp {
                     });
                 },
             );
+            self.multi_control_mirror = mirror_flag;
+            self.clipboard_draft = clip_draft;
+        }
+        for (sid, ev) in pending_inputs {
+            self.dispatch_input_event(sid, ev);
         }
         for sid in to_close {
             self.close_1to1(sid);

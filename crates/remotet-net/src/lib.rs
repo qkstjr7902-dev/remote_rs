@@ -1,16 +1,20 @@
+pub mod file_ops;
 pub mod tls;
 
 use bytes::{Bytes, BytesMut};
+use file_ops::{file_sha256_and_size, StreamingFileReceiver};
 use rand::rngs::OsRng;
 use rand::Rng;
 use rand::RngCore;
 use remotet_proto::{
-    encode_packet, try_decode_packet, ControlMessage, GroupAction, InputEvent, MediaFrame,
-    MediaFrameMeta, Packet, PixelFormat, StreamMode, PROTOCOL_VERSION,
+    encode_packet, try_decode_packet, ControlMessage, DirEntryInfo, FileMessage, GroupAction,
+    InputEvent, MediaFrame, MediaFrameMeta, Packet, PixelFormat, StreamMode, FILE_CHUNK_SIZE,
+    PROTOCOL_VERSION,
 };
 use remotet_storage::DeviceRegistryStore;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,8 +26,11 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-/// Bounded outgoing control queue per session (prevents slow clients from accumulating RAM).
-const OUTBOUND_CTRL_CAPACITY: usize = 64;
+/// Bounded outgoing packet queue per session (prevents slow clients from accumulating RAM).
+const OUTBOUND_PKT_CAPACITY: usize = 96;
+
+/// Max completed/active transfer entries retained in memory for UI display.
+const MAX_TRANSFER_HISTORY: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -54,11 +61,31 @@ pub struct SessionSnapshot {
     pub last_seen_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct TransferProgress {
+    pub transfer_id: u64,
+    pub session_id: u64,
+    pub display_name: String,
+    pub file_name: String,
+    pub is_upload: bool,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteDirListing {
+    pub session_id: u64,
+    pub path: String,
+    pub entries: Vec<DirEntryInfo>,
+    pub error: Option<String>,
+}
+
 /// Owns a single connected client's lifecycle.
 /// Dropping or cancelling `cancel` immediately terminates read/write tasks and frees buffers.
 pub struct SessionHandle {
     pub meta: RwLock<SessionSnapshot>,
-    pub ctrl_tx: mpsc::Sender<ControlMessage>,
+    pub pkt_tx: mpsc::Sender<Packet>,
     /// Latest-frame watch channel: always holds at most 1 frame (overwrite-on-new, zero backlog).
     pub latest_frame_rx: watch::Receiver<Option<Arc<MediaFrame>>>,
     pub cancel: CancellationToken,
@@ -71,8 +98,16 @@ impl SessionHandle {
 
     pub fn try_send_control(&self, msg: ControlMessage) -> Result<(), NetError> {
         let id = self.meta.read().expect("session meta lock").session_id;
-        self.ctrl_tx
-            .try_send(msg)
+        self.pkt_tx
+            .try_send(Packet::Control(msg))
+            .map_err(|_| NetError::SendFailed(id))
+    }
+
+    pub async fn send_packet(&self, pkt: Packet) -> Result<(), NetError> {
+        let id = self.meta.read().expect("session meta lock").session_id;
+        self.pkt_tx
+            .send(pkt)
+            .await
             .map_err(|_| NetError::SendFailed(id))
     }
 
@@ -98,21 +133,86 @@ impl Drop for SessionHandle {
     }
 }
 
-/// Thread-safe registry of all active client sessions.
+/// Thread-safe registry of all active client sessions, file transfers, and remote dir views.
 #[derive(Clone, Default)]
 pub struct SessionRegistry {
     next_id: Arc<AtomicU64>,
+    next_transfer_id: Arc<AtomicU64>,
     sessions: Arc<RwLock<BTreeMap<u64, Arc<SessionHandle>>>>,
     events_tx: Arc<RwLock<Option<mpsc::Sender<String>>>>,
+    transfers: Arc<RwLock<VecDeque<TransferProgress>>>,
+    latest_dir: Arc<RwLock<Option<RemoteDirListing>>>,
+    receive_root: Arc<RwLock<PathBuf>>,
 }
 
 impl SessionRegistry {
     pub fn new(event_tx: Option<mpsc::Sender<String>>) -> Self {
+        let default_rx = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("received");
         Self {
             next_id: Arc::new(AtomicU64::new(1)),
+            next_transfer_id: Arc::new(AtomicU64::new(1)),
             sessions: Arc::new(RwLock::new(BTreeMap::new())),
             events_tx: Arc::new(RwLock::new(event_tx)),
+            transfers: Arc::new(RwLock::new(VecDeque::with_capacity(MAX_TRANSFER_HISTORY))),
+            latest_dir: Arc::new(RwLock::new(None)),
+            receive_root: Arc::new(RwLock::new(default_rx)),
         }
+    }
+
+    pub fn set_receive_root(&self, path: PathBuf) {
+        *self.receive_root.write().expect("rx root lock") = path;
+    }
+
+    pub fn receive_root(&self) -> PathBuf {
+        self.receive_root.read().expect("rx root lock").clone()
+    }
+
+    pub fn alloc_transfer_id(&self) -> u64 {
+        self.next_transfer_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn upsert_transfer(&self, prog: TransferProgress) {
+        let mut q = self.transfers.write().expect("transfers lock");
+        if let Some(existing) = q
+            .iter_mut()
+            .find(|t| t.transfer_id == prog.transfer_id && t.session_id == prog.session_id)
+        {
+            *existing = prog;
+            return;
+        }
+        if q.len() >= MAX_TRANSFER_HISTORY {
+            q.pop_front();
+        }
+        q.push_back(prog);
+    }
+
+    pub fn update_transfer_status(&self, transfer_id: u64, session_id: u64, status: String) {
+        let mut q = self.transfers.write().expect("transfers lock");
+        if let Some(existing) = q
+            .iter_mut()
+            .find(|t| t.transfer_id == transfer_id && t.session_id == session_id)
+        {
+            existing.status = status;
+        }
+    }
+
+    pub fn list_transfers(&self) -> Vec<TransferProgress> {
+        self.transfers
+            .read()
+            .expect("transfers lock")
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn set_latest_dir(&self, listing: RemoteDirListing) {
+        *self.latest_dir.write().expect("dir lock") = Some(listing);
+    }
+
+    pub fn latest_dir(&self) -> Option<RemoteDirListing> {
+        self.latest_dir.read().expect("dir lock").clone()
     }
 
     pub fn emit_event(&self, msg: impl Into<String>) {
@@ -175,6 +275,207 @@ impl SessionRegistry {
             .get(session_id)
             .ok_or(NetError::SessionNotFound(session_id))?;
         handle.try_send_control(ControlMessage::Input(input))
+    }
+
+    /// Multi-control input mirroring: broadcast mouse/keyboard/clipboard to multiple PCs
+    /// with optional randomized jitter (non-blocking).
+    pub fn broadcast_input(
+        &self,
+        session_ids: Vec<u64>,
+        input: InputEvent,
+        random_delay_max_ms: Option<u64>,
+    ) {
+        for id in session_ids {
+            if let Some(handle) = self.get(id) {
+                let ev = input.clone();
+                if let Some(max_ms) = random_delay_max_ms.filter(|&m| m > 0) {
+                    tokio::spawn(async move {
+                        let delay = rand::thread_rng().gen_range(0..=max_ms);
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        let _ = handle.try_send_control(ControlMessage::Input(ev));
+                    });
+                } else {
+                    let _ = handle.try_send_control(ControlMessage::Input(ev));
+                }
+            }
+        }
+    }
+
+    /// Stream a local file in 64 KiB chunks with SHA-256 verification to 1..30 sessions concurrently.
+    pub fn push_file_to_sessions(
+        &self,
+        session_ids: Vec<u64>,
+        local_path: PathBuf,
+        dest_dir: String,
+        run_after_save: bool,
+        is_self_update: bool,
+    ) {
+        let reg = self.clone();
+        tokio::spawn(async move {
+            let file_name = match local_path.file_name().and_then(|s| s.to_str()) {
+                Some(s) => s.to_string(),
+                None => {
+                    reg.emit_event(format!("잘못된 파일 경로: {}", local_path.display()));
+                    return;
+                }
+            };
+            let path_for_hash = local_path.clone();
+            let hash_res =
+                tokio::task::spawn_blocking(move || file_sha256_and_size(&path_for_hash)).await;
+            let (sha256_hex, total_bytes) = match hash_res {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    reg.emit_event(format!("파일 해시 계산 실패: {e}"));
+                    return;
+                }
+                Err(e) => {
+                    reg.emit_event(format!("파일 읽기 태스크 오류: {e}"));
+                    return;
+                }
+            };
+
+            reg.emit_event(format!(
+                "{} 시작: {} ({:.1} KB) -> {}대",
+                if is_self_update {
+                    "원격 업데이트 배포"
+                } else {
+                    "파일 일괄 전송"
+                },
+                file_name,
+                total_bytes as f64 / 1024.0,
+                session_ids.len()
+            ));
+
+            for sid in session_ids {
+                let Some(handle) = reg.get(sid) else {
+                    continue;
+                };
+                let tid = reg.alloc_transfer_id();
+                let display_name = handle.snapshot().display_name;
+                let reg_c = reg.clone();
+                let path_c = local_path.clone();
+                let fname_c = file_name.clone();
+                let dest_c = dest_dir.clone();
+                let sha_c = sha256_hex.clone();
+
+                tokio::spawn(async move {
+                    reg_c.upsert_transfer(TransferProgress {
+                        transfer_id: tid,
+                        session_id: sid,
+                        display_name: display_name.clone(),
+                        file_name: fname_c.clone(),
+                        is_upload: true,
+                        bytes_done: 0,
+                        total_bytes,
+                        status: "전송 중...".into(),
+                    });
+
+                    let start_pkt = Packet::File(FileMessage::PushStart {
+                        transfer_id: tid,
+                        file_name: fname_c.clone(),
+                        dest_dir: dest_c,
+                        total_bytes,
+                        sha256_hex: sha_c.clone(),
+                        run_after_save,
+                        is_self_update,
+                    });
+                    if handle.send_packet(start_pkt).await.is_err() {
+                        reg_c.update_transfer_status(tid, sid, "전송 실패 (연결 끊김)".into());
+                        return;
+                    }
+
+                    let Ok(mut file) = tokio::fs::File::open(&path_c).await else {
+                        reg_c.update_transfer_status(tid, sid, "로컬 파일 열기 실패".into());
+                        return;
+                    };
+                    let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+                    let mut offset: u64 = 0;
+                    loop {
+                        match file.read(&mut buf).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let chunk_pkt = Packet::File(FileMessage::Chunk {
+                                    transfer_id: tid,
+                                    offset,
+                                    data: buf[..n].to_vec(),
+                                });
+                                if handle.send_packet(chunk_pkt).await.is_err() {
+                                    reg_c.update_transfer_status(tid, sid, "전송 중단".into());
+                                    return;
+                                }
+                                offset += n as u64;
+                                reg_c.upsert_transfer(TransferProgress {
+                                    transfer_id: tid,
+                                    session_id: sid,
+                                    display_name: display_name.clone(),
+                                    file_name: fname_c.clone(),
+                                    is_upload: true,
+                                    bytes_done: offset,
+                                    total_bytes,
+                                    status: "전송 중...".into(),
+                                });
+                            }
+                            Err(e) => {
+                                reg_c.update_transfer_status(tid, sid, format!("읽기 오류: {e}"));
+                                return;
+                            }
+                        }
+                    }
+
+                    let fin_pkt = Packet::File(FileMessage::Finish {
+                        transfer_id: tid,
+                        sha256_hex: sha_c,
+                    });
+                    if handle.send_packet(fin_pkt).await.is_err() {
+                        reg_c.update_transfer_status(tid, sid, "완료 신호 실패".into());
+                        return;
+                    }
+                    reg_c.update_transfer_status(tid, sid, "검증 대기...".into());
+                });
+            }
+        });
+    }
+
+    /// Request a remote file download from `session_id` into `receive_root/<display_name>/`.
+    pub fn request_pull_file(&self, session_id: u64, remote_path: String) {
+        let Some(handle) = self.get(session_id) else {
+            return;
+        };
+        let tid = self.alloc_transfer_id();
+        let display_name = handle.snapshot().display_name;
+        self.upsert_transfer(TransferProgress {
+            transfer_id: tid,
+            session_id,
+            display_name: display_name.clone(),
+            file_name: remote_path.clone(),
+            is_upload: false,
+            bytes_done: 0,
+            total_bytes: 0,
+            status: "요청 중...".into(),
+        });
+        let reg = self.clone();
+        tokio::spawn(async move {
+            let pkt = Packet::File(FileMessage::PullRequest {
+                transfer_id: tid,
+                remote_path,
+            });
+            if handle.send_packet(pkt).await.is_err() {
+                reg.update_transfer_status(tid, session_id, "요청 실패".into());
+            }
+        });
+    }
+
+    /// Request remote directory listing for the file browser panel.
+    pub fn request_list_dir(&self, session_id: u64, path: String) {
+        let Some(handle) = self.get(session_id) else {
+            return;
+        };
+        let req_id = self.alloc_transfer_id();
+        tokio::spawn(async move {
+            let _ = handle
+                .send_packet(Packet::File(FileMessage::ListDirRequest { req_id, path }))
+                .await;
+        });
     }
 
     /// Broadcast a group action to selected sessions with optional randomized jitter
@@ -468,7 +769,7 @@ async fn handle_client_connection(
     };
 
     let session_id = registry.alloc_id();
-    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(OUTBOUND_CTRL_CAPACITY);
+    let (pkt_tx, mut pkt_rx) = mpsc::channel::<Packet>(OUTBOUND_PKT_CAPACITY);
     let (frame_tx, frame_rx) = watch::channel::<Option<Arc<MediaFrame>>>(None);
 
     let snapshot = SessionSnapshot {
@@ -489,7 +790,7 @@ async fn handle_client_connection(
 
     let handle = Arc::new(SessionHandle {
         meta: RwLock::new(snapshot),
-        ctrl_tx,
+        pkt_tx,
         latest_frame_rx: frame_rx,
         cancel: cancel.clone(),
     });
@@ -517,17 +818,17 @@ async fn handle_client_connection(
 
     let (mut reader, mut writer) = tokio::io::split(stream);
 
-    // Writer task
+    // Writer task (sends both Control and File packets)
     let write_cancel = cancel.clone();
     let writer_task = tokio::spawn(async move {
-        let mut out = BytesMut::with_capacity(4096);
+        let mut out = BytesMut::with_capacity(80 * 1024);
         loop {
             tokio::select! {
                 _ = write_cancel.cancelled() => break,
-                msg = ctrl_rx.recv() => {
-                    let Some(msg) = msg else { break; };
+                pkt = pkt_rx.recv() => {
+                    let Some(pkt) = pkt else { break; };
                     out.clear();
-                    if encode_packet(&Packet::Control(msg), &mut out).is_err() {
+                    if encode_packet(&pkt, &mut out).is_err() {
                         break;
                     }
                     if writer.write_all(&out).await.is_err() {
@@ -541,6 +842,7 @@ async fn handle_client_connection(
     // Reader loop (bounded buffer, overwrites latest frame without queuing)
     let mut last_activity = Instant::now();
     let watchdog_interval = Duration::from_secs(15);
+    let mut active_pulls: BTreeMap<u64, StreamingFileReceiver> = BTreeMap::new();
 
     loop {
         tokio::select! {
@@ -570,6 +872,131 @@ async fn handle_client_connection(
                                         "ACK [{display_name}] seq={seq} ok={ok} {}",
                                         detail.unwrap_or_default()
                                     ));
+                                }
+                                Packet::File(fmsg) => match fmsg {
+                                    FileMessage::PullMeta {
+                                        transfer_id,
+                                        file_name,
+                                        total_bytes,
+                                        sha256_hex,
+                                    } => {
+                                        let dest = registry.receive_root().join(&display_name);
+                                        match StreamingFileReceiver::start(
+                                            transfer_id,
+                                            &dest,
+                                            &file_name,
+                                            total_bytes,
+                                            sha256_hex,
+                                            false,
+                                            false,
+                                        ) {
+                                            Ok(rx) => {
+                                                active_pulls.insert(transfer_id, rx);
+                                                registry.upsert_transfer(TransferProgress {
+                                                    transfer_id,
+                                                    session_id,
+                                                    display_name: display_name.clone(),
+                                                    file_name,
+                                                    is_upload: false,
+                                                    bytes_done: 0,
+                                                    total_bytes,
+                                                    status: "수신 중...".into(),
+                                                });
+                                            }
+                                            Err(e) => {
+                                                registry.update_transfer_status(
+                                                    transfer_id,
+                                                    session_id,
+                                                    format!("수신 시작 실패: {e}"),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    FileMessage::Chunk {
+                                        transfer_id,
+                                        data,
+                                        ..
+                                    } => {
+                                        if let Some(rx) = active_pulls.get_mut(&transfer_id) {
+                                            if let Ok(done) = rx.write_chunk(&data) {
+                                                registry.upsert_transfer(TransferProgress {
+                                                    transfer_id,
+                                                    session_id,
+                                                    display_name: display_name.clone(),
+                                                    file_name: rx
+                                                        .final_path
+                                                        .file_name()
+                                                        .and_then(|s| s.to_str())
+                                                        .unwrap_or("")
+                                                        .to_string(),
+                                                    is_upload: false,
+                                                    bytes_done: done,
+                                                    total_bytes: rx.total_bytes,
+                                                    status: "수신 중...".into(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    FileMessage::Finish {
+                                        transfer_id,
+                                        sha256_hex,
+                                    } => {
+                                        if let Some(rx) = active_pulls.remove(&transfer_id) {
+                                            match rx.finish(&sha256_hex) {
+                                                Ok(saved) => {
+                                                    registry.update_transfer_status(
+                                                        transfer_id,
+                                                        session_id,
+                                                        "완료 (SHA-256 일치)".into(),
+                                                    );
+                                                    registry.emit_event(format!(
+                                                        "파일 수신 완료 [{display_name}]: {}",
+                                                        saved.display()
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    registry.update_transfer_status(
+                                                        transfer_id,
+                                                        session_id,
+                                                        format!("검증 실패: {e}"),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    FileMessage::TransferResult {
+                                        transfer_id,
+                                        ok,
+                                        detail,
+                                    } => {
+                                        let st = if ok {
+                                            format!("완료 ({detail})")
+                                        } else {
+                                            format!("실패 ({detail})")
+                                        };
+                                        registry.update_transfer_status(
+                                            transfer_id,
+                                            session_id,
+                                            st.clone(),
+                                        );
+                                        registry.emit_event(format!(
+                                            "파일 전송 결과 [{display_name}] #{transfer_id}: {st}"
+                                        ));
+                                    }
+                                    FileMessage::ListDirResponse {
+                                        path,
+                                        entries,
+                                        error,
+                                        ..
+                                    } => {
+                                        registry.set_latest_dir(RemoteDirListing {
+                                            session_id,
+                                            path,
+                                            entries,
+                                            error,
+                                        });
+                                    }
+                                    _ => {}
                                 }
                                 _ => {}
                             }
