@@ -779,13 +779,22 @@ impl eframe::App for RemoteTMgrApp {
                 return;
             }
 
-            let cols = self.config.grid_columns.max(1);
+            let max_cols = self.config.grid_columns.max(1);
             let avail_w = ui.available_width();
-            let spacing = 8.0;
-            let tile_w = ((avail_w - spacing * (cols as f32 + 1.0)) / cols as f32).max(140.0);
+            let spacing = 8.0_f32;
+            let min_tile_w = 180.0_f32;
+            // Responsive wrap: automatically reduce column count when window narrows so tiles never clip.
+            let fit_cols = ((avail_w - spacing) / (min_tile_w + spacing))
+                .floor()
+                .max(1.0) as usize;
+            let cols = max_cols.min(fit_cols);
+            let tile_w =
+                ((avail_w - spacing * (cols as f32 + 1.0)) / cols as f32).max(120.0);
             let tile_h = tile_w * 9.0 / 16.0;
 
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                 egui::Grid::new("pc_monitor_grid")
                     .spacing([spacing, spacing])
                     .show(ui, |ui| {
@@ -1195,9 +1204,24 @@ impl eframe::App for RemoteTMgrApp {
 
                         if let Some(tid) = tex_id {
                             let avail = ui.available_size();
-                            let resp = ui.add(
-                                egui::Image::new((tid, avail)).sense(egui::Sense::click_and_drag()),
-                            );
+                            let aspect = if snap.screen_height > 0 {
+                                snap.screen_width as f32 / snap.screen_height as f32
+                            } else {
+                                16.0 / 9.0
+                            };
+                            let fit_size = if avail.x / avail.y.max(1.0) > aspect {
+                                egui::vec2(avail.y * aspect, avail.y)
+                            } else {
+                                egui::vec2(avail.x, avail.x / aspect)
+                            };
+                            let resp = ui
+                                .centered_and_justified(|ui| {
+                                    ui.add(
+                                        egui::Image::new((tid, fit_size))
+                                            .sense(egui::Sense::click_and_drag()),
+                                    )
+                                })
+                                .inner;
                             if let Some(pos) = resp.hover_pos() {
                                 let nx = (((pos.x - resp.rect.left()) / resp.rect.width().max(1.0))
                                     .clamp(0.0, 1.0)
