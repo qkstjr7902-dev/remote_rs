@@ -38,6 +38,7 @@ struct RemoteTMgrApp {
     internal_sim_token: String,
     cert_fp: String,
     show_pairing_window: bool,
+    last_paired_ts: u64,
     server_cancel: CancellationToken,
     sim_cancel: Option<CancellationToken>,
 
@@ -103,6 +104,12 @@ impl RemoteTMgrApp {
         logs.push(format!("TLS 1.3 활성 | 지문: {}...", &cert_fp[..16]));
 
         let devices = DeviceRegistryStore::load_or_create(&config_dir);
+        let last_paired_ts = devices
+            .list_devices()
+            .iter()
+            .map(|d| d.paired_at_ms)
+            .max()
+            .unwrap_or(0);
         let pairing = PairingManager::new();
         let internal_sim_token = generate_device_token();
         let auth_ctx = ManagerAuthContext {
@@ -143,6 +150,7 @@ impl RemoteTMgrApp {
             internal_sim_token,
             cert_fp,
             show_pairing_window: false,
+            last_paired_ts,
             server_cancel,
             sim_cancel: None,
             config_store,
@@ -401,6 +409,17 @@ impl eframe::App for RemoteTMgrApp {
         let online_device_ids: BTreeSet<String> =
             snapshots.iter().map(|(s, _)| s.device_id.clone()).collect();
         let paired_devices = self.devices.list_devices();
+        let max_paired_ts = paired_devices
+            .iter()
+            .map(|d| d.paired_at_ms)
+            .max()
+            .unwrap_or(0);
+        if max_paired_ts > self.last_paired_ts {
+            self.last_paired_ts = max_paired_ts;
+            if self.show_pairing_window {
+                self.show_pairing_window = false;
+            }
+        }
         let offline_devices: Vec<_> = paired_devices
             .iter()
             .filter(|d| !d.revoked && !online_device_ids.contains(&d.device_id))
@@ -623,50 +642,56 @@ impl eframe::App for RemoteTMgrApp {
                     paired_devices.len(),
                     offline_devices.len()
                 ));
+                ui.small("우클릭: 차단 / 삭제");
                 egui::ScrollArea::vertical()
                     .id_salt("paired_devices_scroll")
                     .max_height(220.0)
                     .show(ui, |ui| {
                         for dev in &paired_devices {
                             let is_online = online_device_ids.contains(&dev.device_id);
-                            ui.horizontal(|ui| {
-                                let (status, color) = if dev.revoked {
-                                    ("🚫", egui::Color32::GRAY)
-                                } else if is_online {
-                                    ("🟢", egui::Color32::from_rgb(110, 230, 130))
+                            let (status, color) = if dev.revoked {
+                                ("🚫", egui::Color32::GRAY)
+                            } else if is_online {
+                                ("🟢", egui::Color32::from_rgb(110, 230, 130))
+                            } else {
+                                ("🔴", egui::Color32::from_rgb(255, 105, 105))
+                            };
+                            let label = egui::RichText::new(format!("{status} {}", dev.display_name))
+                                .color(color);
+                            let resp = ui.add(
+                                egui::Label::new(label).sense(egui::Sense::click()),
+                            );
+                            resp.context_menu(|ui| {
+                                let toggle_text = if dev.revoked {
+                                    "✅ 차단 해제 (허용)"
                                 } else {
-                                    ("🔴", egui::Color32::from_rgb(255, 105, 105))
+                                    "🚫 차단"
                                 };
-                                ui.colored_label(color, format!("{status} {}", dev.display_name));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("삭제").clicked() {
-                                            self.devices.remove_device(&dev.device_id);
+                                if ui.button(toggle_text).clicked() {
+                                    let next = !dev.revoked;
+                                    self.devices.set_revoked(&dev.device_id, next);
+                                    if next {
+                                        let dropped =
                                             self.registry.disconnect_device(&dev.device_id);
-                                            self.logs
-                                                .push(format!("기기 삭제: {}", dev.display_name));
-                                        }
-                                        let btn = if dev.revoked { "허용" } else { "차단" };
-                                        if ui.small_button(btn).clicked() {
-                                            let next = !dev.revoked;
-                                            self.devices.set_revoked(&dev.device_id, next);
-                                            if next {
-                                                let dropped =
-                                                    self.registry.disconnect_device(&dev.device_id);
-                                                self.logs.push(format!(
-                                                    "기기 차단: {} (활성 세션 {}건 종료)",
-                                                    dev.display_name, dropped
-                                                ));
-                                            } else {
-                                                self.logs.push(format!(
-                                                    "기기 차단 해제: {}",
-                                                    dev.display_name
-                                                ));
-                                            }
-                                        }
-                                    },
-                                );
+                                        self.logs.push(format!(
+                                            "기기 차단: {} (활성 세션 {}건 종료)",
+                                            dev.display_name, dropped
+                                        ));
+                                    } else {
+                                        self.logs.push(format!(
+                                            "기기 차단 해제: {}",
+                                            dev.display_name
+                                        ));
+                                    }
+                                    ui.close_menu();
+                                }
+                                if ui.button("🗑 삭제").clicked() {
+                                    self.devices.remove_device(&dev.device_id);
+                                    self.registry.disconnect_device(&dev.device_id);
+                                    self.logs
+                                        .push(format!("기기 삭제: {}", dev.display_name));
+                                    ui.close_menu();
+                                }
                             });
                         }
                     });
