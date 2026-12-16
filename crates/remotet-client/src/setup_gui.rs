@@ -48,6 +48,14 @@ pub fn show_pairing_dialog(
     win32_dlg::run_dialog(default_addr, default_name, default_group)
 }
 
+#[cfg(windows)]
+pub fn show_error_box(title: &str, message: &str) {
+    win32_dlg::show_error(title, message);
+}
+
+#[cfg(not(windows))]
+pub fn show_error_box(_title: &str, _message: &str) {}
+
 /// Checks if another `remotet-client.exe` is already running via a Windows named mutex.
 /// Returns `Ok(guard)` if this is the first instance, or `Err(user_wants_reconfigure)` if already running.
 #[cfg(windows)]
@@ -203,6 +211,16 @@ mod win32_dlg {
         ) -> isize;
         fn GetLastError() -> u32;
         fn CloseHandle(h: isize) -> i32;
+    }
+
+    pub fn show_error(title: &str, message: &str) {
+        const MB_OK: u32 = 0x0000_0000;
+        const MB_ICONERROR: u32 = 0x0000_0010;
+        let msg = to_wide(message);
+        let cap = to_wide(title);
+        unsafe {
+            MessageBoxW(0, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
+        }
     }
 
     pub fn acquire_or_prompt() -> Result<super::SingleInstanceGuard, bool> {

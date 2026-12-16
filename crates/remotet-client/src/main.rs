@@ -71,7 +71,11 @@ impl Default for ClientConfig {
 }
 
 fn config_path() -> PathBuf {
-    PathBuf::from("client_config.json")
+    // Anchor next to `remotet-client.exe` so Windows auto-start (CWD=System32) always finds it.
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("client_config.json")))
+        .unwrap_or_else(|| PathBuf::from("client_config.json"))
 }
 
 fn save_config(cfg: &ClientConfig) {
@@ -104,7 +108,10 @@ fn load_config() -> (ClientConfig, Option<String>, bool) {
         }
         if i + 1 < args.len() {
             match args[i].as_str() {
-                "--manager" => cfg.manager_addr = args[i + 1].clone(),
+                "--manager" => {
+                    cfg.manager_addr =
+                        remotet_net::netinfo::normalize_manager_addr(&args[i + 1], 65333);
+                }
                 "--name" => cfg.display_name = args[i + 1].clone(),
                 "--group" => cfg.group_name = args[i + 1].clone(),
                 "--pair" => pair_code = Some(args[i + 1].clone()),
@@ -116,6 +123,7 @@ fn load_config() -> (ClientConfig, Option<String>, bool) {
             i += 1;
         }
     }
+    cfg.manager_addr = remotet_net::netinfo::normalize_manager_addr(&cfg.manager_addr, 65333);
     (cfg, pair_code, force_setup)
 }
 
@@ -138,7 +146,8 @@ async fn main() {
         if let Some(res) =
             setup_gui::show_pairing_dialog(&cfg.manager_addr, &cfg.display_name, &cfg.group_name)
         {
-            cfg.manager_addr = res.manager_addr;
+            cfg.manager_addr =
+                remotet_net::netinfo::normalize_manager_addr(&res.manager_addr, 65333);
             if !res.display_name.is_empty() {
                 cfg.display_name = res.display_name;
             }
@@ -173,7 +182,8 @@ async fn main() {
                 &cfg.display_name,
                 &cfg.group_name,
             ) {
-                cfg.manager_addr = res.manager_addr;
+                cfg.manager_addr =
+                    remotet_net::netinfo::normalize_manager_addr(&res.manager_addr, 65333);
                 if !res.display_name.is_empty() {
                     cfg.display_name = res.display_name;
                 }
@@ -183,6 +193,7 @@ async fn main() {
                 return;
             }
         }
+        let was_pairing = pair_code.is_some();
         match run_session(&mut cfg, &mut pair_code).await {
             Ok(()) => {
                 info!("Session ended cleanly; reconnecting...");
@@ -190,8 +201,14 @@ async fn main() {
             }
             Err(e) => {
                 warn!("Connection error: {e}; retrying in {backoff_secs}s");
-                // If manager rejected stale/unregistered token or expired code, reopen pairing GUI.
-                if e.contains("authentication rejected") {
+                if was_pairing || e.contains("authentication rejected") {
+                    setup_gui::show_error_box(
+                        "RemoteT 연결/페어링 실패",
+                        &format!(
+                            "매니저({})에 연결하지 못했습니다.\n\n원인: {e}\n\n확인 사항:\n1. 매니저가 실행 중인지 확인\n2. 6자리 페어링 코드가 유효한지 확인\n3. 다른 PC라면 매니저 Windows 방화벽 TCP 65333 포트 허용 필요",
+                            cfg.manager_addr
+                        ),
+                    );
                     cfg.encrypted_token_hex = None;
                     pair_code = None;
                     save_config(&cfg);

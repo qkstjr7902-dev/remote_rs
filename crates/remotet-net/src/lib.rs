@@ -1,4 +1,5 @@
 pub mod file_ops;
+pub mod netinfo;
 pub mod tls;
 
 use bytes::{Bytes, BytesMut};

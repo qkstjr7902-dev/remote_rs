@@ -16,7 +16,7 @@ use remotet_storage::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -39,6 +39,9 @@ struct RemoteTMgrApp {
     pairing: PairingManager,
     internal_sim_token: String,
     cert_fp: String,
+    lan_ip: String,
+    public_ip: Arc<RwLock<Option<String>>>,
+    listen_port: u16,
     show_pairing_window: bool,
     last_paired_ts: u64,
     server_cancel: CancellationToken,
@@ -90,13 +93,28 @@ impl RemoteTMgrApp {
                 .expect("tokio runtime"),
         );
 
-        let config_dir = std::env::current_dir()
-            .unwrap_or_else(|_| std::path::PathBuf::from("."))
-            .join("config");
+        // Always anchor config/certs next to `remotet-mgr.exe` (never depend on shortcut CWD).
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let config_dir = exe_dir.join("config");
         let config_store = ConfigStore::new(&config_dir);
         let (mut config, recovery_notice) = config_store.load_or_recover();
         if !config.groups.iter().any(|g| g == "기본") {
             config.groups.insert(1.min(config.groups.len()), "기본".into());
+        }
+
+        let listen_port = remotet_net::netinfo::extract_port(&config.listen_addr);
+        let lan_ip = remotet_net::netinfo::detect_lan_ipv4();
+        let public_ip: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+        {
+            let pub_slot = public_ip.clone();
+            rt.spawn(async move {
+                if let Some(ip) = remotet_net::netinfo::fetch_public_ipv4().await {
+                    *pub_slot.write().expect("public_ip lock") = Some(ip);
+                }
+            });
         }
 
         let (event_tx, event_rx) = mpsc::channel::<String>(512);
@@ -127,6 +145,7 @@ impl RemoteTMgrApp {
         };
 
         let registry = SessionRegistry::new(Some(event_tx));
+        registry.set_receive_root(exe_dir.join("received"));
         let server_cancel = CancellationToken::new();
 
         let initial_mode = StreamMode::GridThumbnail {
@@ -155,6 +174,9 @@ impl RemoteTMgrApp {
             pairing,
             internal_sim_token,
             cert_fp,
+            lan_ip,
+            public_ip,
+            listen_port,
             show_pairing_window: false,
             last_paired_ts,
             server_cancel,
@@ -442,9 +464,40 @@ impl eframe::App for RemoteTMgrApp {
         }
 
         // Top toolbar
+        let lan_endpoint = format!("{}:{}", self.lan_ip, self.listen_port);
+        let ext_endpoint = self
+            .public_ip
+            .read()
+            .expect("public_ip lock")
+            .as_ref()
+            .map(|ip| format!("{ip}:{}", self.listen_port));
+
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("RemoteT Rust Manager");
+                ui.separator();
+
+                if ui
+                    .small_button(format!("🌐 내부: {lan_endpoint}"))
+                    .on_hover_text("클릭하여 내부(LAN) 접속 주소 복사")
+                    .clicked()
+                {
+                    ui.output_mut(|o| o.copied_text = lan_endpoint.clone());
+                    self.logs.push(format!("내부 접속 주소 복사: {lan_endpoint}"));
+                }
+                let ext_label = ext_endpoint
+                    .as_deref()
+                    .unwrap_or("외부 IP 조회 중...");
+                if ui
+                    .small_button(format!("🌍 외부: {ext_label}"))
+                    .on_hover_text("클릭하여 외부(공인) 접속 주소 복사 (공유기 포트포워딩 필요)")
+                    .clicked()
+                {
+                    if let Some(ext) = &ext_endpoint {
+                        ui.output_mut(|o| o.copied_text = ext.clone());
+                        self.logs.push(format!("외부 접속 주소 복사: {ext}"));
+                    }
+                }
                 ui.separator();
 
                 if ui.button("🔑 새 PC 페어링").clicked() {
@@ -888,10 +941,22 @@ impl eframe::App for RemoteTMgrApp {
                         );
                         ui.label(format!("남은 시간: {:02}:{:02}", rem_secs / 60, rem_secs % 60));
                         ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(format!("내부(LAN) 주소: {lan_endpoint}"));
+                            if ui.small_button("복사").clicked() {
+                                ui.output_mut(|o| o.copied_text = lan_endpoint.clone());
+                            }
+                        });
+                        if let Some(ext) = &ext_endpoint {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("외부(공인) 주소: {ext}"));
+                                if ui.small_button("복사").clicked() {
+                                    ui.output_mut(|o| o.copied_text = ext.clone());
+                                }
+                            });
+                        }
                         let cmd = format!(
-                            "remotet-client.exe --manager {} --pair {}",
-                            self.config.listen_addr.replace("0.0.0.0", "<매니저IP>"),
-                            code
+                            "remotet-client.exe --manager {lan_endpoint} --pair {code}"
                         );
                         ui.monospace(&cmd);
                         ui.horizontal(|ui| {
