@@ -1337,8 +1337,7 @@ impl eframe::App for RemoteTMgrApp {
                                 let ny = (((pos.y - resp.rect.top()) / resp.rect.height().max(1.0))
                                     .clamp(0.0, 1.0)
                                     * 65535.0) as u16;
-                                if resp.clicked() || resp.secondary_clicked() {
-                                    let btn = if resp.secondary_clicked() { 1 } else { 0 };
+                                if resp.drag_started() || resp.dragged() {
                                     pending_inputs.push((
                                         sid,
                                         InputEvent::MouseMove {
@@ -1346,20 +1345,43 @@ impl eframe::App for RemoteTMgrApp {
                                             norm_y: ny,
                                         },
                                     ));
+                                }
+                                let (l_down, l_up, r_down, r_up, m_down, m_up) = vctx.input(|i| {
+                                    (
+                                        i.pointer.button_pressed(egui::PointerButton::Primary),
+                                        i.pointer.button_released(egui::PointerButton::Primary),
+                                        i.pointer.button_pressed(egui::PointerButton::Secondary),
+                                        i.pointer.button_released(egui::PointerButton::Secondary),
+                                        i.pointer.button_pressed(egui::PointerButton::Middle),
+                                        i.pointer.button_released(egui::PointerButton::Middle),
+                                    )
+                                });
+                                if l_down || l_up || r_down || r_up || m_down || m_up {
                                     pending_inputs.push((
                                         sid,
-                                        InputEvent::MouseButton {
-                                            button: btn,
-                                            pressed: true,
+                                        InputEvent::MouseMove {
+                                            norm_x: nx,
+                                            norm_y: ny,
                                         },
                                     ));
-                                    pending_inputs.push((
-                                        sid,
-                                        InputEvent::MouseButton {
-                                            button: btn,
-                                            pressed: false,
-                                        },
-                                    ));
+                                }
+                                if l_down {
+                                    pending_inputs.push((sid, InputEvent::MouseButton { button: 0, pressed: true }));
+                                }
+                                if l_up {
+                                    pending_inputs.push((sid, InputEvent::MouseButton { button: 0, pressed: false }));
+                                }
+                                if r_down {
+                                    pending_inputs.push((sid, InputEvent::MouseButton { button: 1, pressed: true }));
+                                }
+                                if r_up {
+                                    pending_inputs.push((sid, InputEvent::MouseButton { button: 1, pressed: false }));
+                                }
+                                if m_down {
+                                    pending_inputs.push((sid, InputEvent::MouseButton { button: 2, pressed: true }));
+                                }
+                                if m_up {
+                                    pending_inputs.push((sid, InputEvent::MouseButton { button: 2, pressed: false }));
                                 }
                                 let scroll_y = vctx.input(|i| i.smooth_scroll_delta.y);
                                 if scroll_y.abs() > 0.5 {

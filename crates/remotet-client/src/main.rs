@@ -129,6 +129,7 @@ fn load_config() -> (ClientConfig, Option<String>, bool) {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 1)]
 async fn main() {
+    sysinfo::enable_dpi_awareness();
     sysinfo::lower_process_priority();
     tracing_subscriber::fmt().with_env_filter("info").init();
     let (mut cfg, mut pair_code, mut force_setup) = load_config();
@@ -461,10 +462,18 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                 }
             }
             _ = frame_tick.tick() => {
+                let (src_w, src_h) = capturer.screen_size();
                 let (dst_w, dst_h, jpeg_quality) = match mode {
                     StreamMode::Paused => continue,
-                    StreamMode::GridThumbnail { width, height, .. } => (width.min(320), height.min(180), 55u8),
-                    StreamMode::Active1to1 { quality, .. } => (960, 540, quality.clamp(35, 90)),
+                    StreamMode::GridThumbnail { width, height, .. } => {
+                        let (w, h) = fit_aspect(src_w, src_h, width.min(320), height.min(180));
+                        (w, h, 55u8)
+                    }
+                    StreamMode::Active1to1 { quality, .. } => {
+                        // Preserve exact physical aspect ratio up to crisp 1920x1080 (Full HD) for 1:1 control.
+                        let (w, h) = fit_aspect(src_w, src_h, 1920, 1080);
+                        (w, h, quality.clamp(50, 92))
+                    }
                 };
                 if let Err(e) = capturer.capture_bgra_scaled(dst_w, dst_h, &mut pixel_buf) {
                     warn!("Capture error: {e}");
@@ -522,6 +531,17 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
     drop(low_tx);
     let _ = writer_task.await;
     session_res
+}
+
+fn fit_aspect(src_w: u16, src_h: u16, max_w: u16, max_h: u16) -> (u16, u16) {
+    let sw = (src_w as f32).max(1.0);
+    let sh = (src_h as f32).max(1.0);
+    let mw = (max_w as f32).max(1.0);
+    let mh = (max_h as f32).max(1.0);
+    let scale = (mw / sw).min(mh / sh).min(1.0);
+    let w = ((sw * scale).round() as u16).max(2) & !1;
+    let h = ((sh * scale).round() as u16).max(2) & !1;
+    (w.max(2), h.max(2))
 }
 
 fn fast_frame_hash(rgba: &[u8]) -> u64 {

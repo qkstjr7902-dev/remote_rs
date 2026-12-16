@@ -1,3 +1,24 @@
+/// Enables Per-Monitor DPI Awareness V2 so `GetSystemMetrics` and `StretchBlt`
+/// always see true physical screen pixels (fixes cropped/blurry capture at 125%/150% Windows scaling).
+#[cfg(windows)]
+pub fn enable_dpi_awareness() {
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+        fn SetProcessDPIAware() -> i32;
+    }
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            SetProcessDPIAware();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn enable_dpi_awareness() {}
+
 /// Lowers client process priority to `BELOW_NORMAL_PRIORITY_CLASS` so background
 /// capture/networking never interferes with foreground applications or games.
 #[cfg(windows)]
