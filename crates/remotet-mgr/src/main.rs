@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod file_dialog;
 mod keymap;
 mod mem;
 
@@ -25,6 +26,13 @@ use tokio_util::sync::CancellationToken;
 /// Use mimalloc globally for low fragmentation and fast OS page return during 24/7 uptime.
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileTab {
+    Send,
+    Receive,
+    Update,
+}
 
 /// Per-session fixed GPU texture slot (updated in-place via `TextureHandle::set` to avoid churn).
 struct TextureSlot {
@@ -71,12 +79,12 @@ struct RemoteTMgrApp {
 
     // File transfer & remote update UI
     show_file_window: bool,
+    file_tab: FileTab,
     push_local_path: String,
-    push_dest_dir: String,
+    update_exe_path: String,
     push_run_after: bool,
     pull_target_session: Option<u64>,
     pull_remote_dir: String,
-    pull_remote_file: String,
 
     last_mem_check: Instant,
     working_set_mib: f64,
@@ -207,12 +215,12 @@ impl RemoteTMgrApp {
             multi_control_mirror: false,
             clipboard_draft: String::new(),
             show_file_window: false,
-            push_local_path: initial_push_path,
-            push_dest_dir: String::new(),
+            file_tab: FileTab::Send,
+            push_local_path: String::new(),
+            update_exe_path: initial_push_path,
             push_run_after: false,
             pull_target_session: None,
             pull_remote_dir: String::new(),
-            pull_remote_file: String::new(),
             last_mem_check: Instant::now(),
             working_set_mib: mem::process_working_set_mib(),
         }
@@ -431,6 +439,7 @@ impl eframe::App for RemoteTMgrApp {
         });
         if let Some(first) = dropped.first() {
             self.push_local_path = first.to_string_lossy().to_string();
+            self.file_tab = FileTab::Send;
             self.show_file_window = true;
             self.logs.push(format!("드래그&드롭 파일 선택: {}", self.push_local_path));
         }
@@ -1037,214 +1046,306 @@ impl eframe::App for RemoteTMgrApp {
 
         if self.show_file_window {
             let mut open = self.show_file_window;
-            egui::Window::new("📁 파일 보내기 / 받기 / 원격 업데이트 (64KB 스트리밍 + SHA-256)")
+            egui::Window::new("📁 파일 전송 / 업데이트")
                 .open(&mut open)
-                .default_width(560.0)
+                .default_width(470.0)
+                .resizable(false)
                 .show(ctx, |ui| {
-                    ui.heading("1) 파일 일괄 보내기 (드래그&드롭 지원)");
+                    // Clean 3-tab bar
                     ui.horizontal(|ui| {
-                        ui.label("로컬 파일:");
-                        ui.text_edit_singleline(&mut self.push_local_path);
+                        ui.selectable_value(&mut self.file_tab, FileTab::Send, "📤 파일 보내기");
+                        ui.selectable_value(&mut self.file_tab, FileTab::Receive, "📥 파일 받기");
+                        ui.selectable_value(
+                            &mut self.file_tab,
+                            FileTab::Update,
+                            "🔄 클라이언트 업데이트",
+                        );
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("대상 폴더 (비우면 Downloads\\RemoteT_Received):");
-                        ui.text_edit_singleline(&mut self.push_dest_dir);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.push_run_after, "전송 후 자동 실행");
-                        let target_count = self.selected_sessions.len();
-                        if ui
-                            .button(format!("📤 선택 PC 일괄 보내기 ({target_count}대)"))
-                            .clicked()
-                            && !self.push_local_path.trim().is_empty()
-                            && target_count > 0
-                        {
-                            let ids: Vec<u64> = self.selected_sessions.iter().copied().collect();
-                            let local = PathBuf::from(self.push_local_path.trim());
-                            let dest = self.push_dest_dir.trim().to_string();
-                            let run_after = self.push_run_after;
-                            let reg = self.registry.clone();
-                            self.rt.spawn(async move {
-                                reg.push_file_to_sessions(ids, local, dest, run_after, false);
+                    ui.separator();
+
+                    let target_count = self.selected_sessions.len();
+
+                    match self.file_tab {
+                        FileTab::Send => {
+                            ui.small("파일을 이 창에 끌어다 놓거나 아래 버튼으로 선택하세요.");
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("📂 파일 선택...").clicked() {
+                                    if let Some(p) = file_dialog::pick_local_file(false) {
+                                        self.push_local_path = p.to_string_lossy().to_string();
+                                    }
+                                }
+                                let display_name = PathBuf::from(&self.push_local_path)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("선택된 파일 없음")
+                                    .to_string();
+                                ui.strong(display_name);
                             });
-                        }
-                        if ui
-                            .button(format!("🔄 선택 PC 원격 업데이트 ({target_count}대)"))
-                            .on_hover_text("새 remotet-client.exe를 SHA-256 검증 후 교체·재실행합니다. 최초 페어링/연결 정보(client_config.json)는 그대로 유지됩니다.")
-                            .clicked()
-                            && !self.push_local_path.trim().is_empty()
-                            && target_count > 0
-                        {
-                            let local = PathBuf::from(self.push_local_path.trim());
-                            let is_exe = local
-                                .extension()
-                                .and_then(|s| s.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-                            if !is_exe || !local.exists() {
-                                self.logs.push(format!(
-                                    "원격 업데이트 취소: 유효한 .exe 파일이 아닙니다 ({})",
-                                    local.display()
-                                ));
+                            ui.small("저장 위치: 클라이언트 PC 바탕화면\\다운로드");
+                            ui.add_space(6.0);
+                            ui.checkbox(&mut self.push_run_after, "전송 완료 후 바로 실행");
+                            ui.add_space(6.0);
+
+                            let can_send = !self.push_local_path.trim().is_empty() && target_count > 0;
+                            let btn_text = if target_count == 0 {
+                                "그리드에서 보낼 PC를 먼저 선택하세요".to_string()
                             } else {
+                                format!("📤 선택된 PC {target_count}대에 파일 보내기")
+                            };
+                            if ui
+                                .add_enabled(
+                                    can_send,
+                                    egui::Button::new(egui::RichText::new(btn_text).strong())
+                                        .min_size(egui::vec2(ui.available_width(), 32.0)),
+                                )
+                                .clicked()
+                            {
                                 let ids: Vec<u64> =
                                     self.selected_sessions.iter().copied().collect();
+                                let local = PathBuf::from(self.push_local_path.trim());
+                                let run_after = self.push_run_after;
                                 let reg = self.registry.clone();
                                 self.rt.spawn(async move {
                                     reg.push_file_to_sessions(
                                         ids,
                                         local,
                                         String::new(),
+                                        run_after,
                                         false,
-                                        true,
                                     );
                                 });
                             }
                         }
-                    });
+                        FileTab::Receive => {
+                            let cur_target = self
+                                .pull_target_session
+                                .filter(|id| active_ids.contains(id))
+                                .or_else(|| self.selected_sessions.iter().next().copied())
+                                .or_else(|| snapshots.first().map(|(s, _)| s.session_id));
+                            self.pull_target_session = cur_target;
 
-                    ui.separator();
-                    ui.heading("2) 원격 파일 받기 & 폴더 탐색");
-                    let cur_target = self
-                        .pull_target_session
-                        .filter(|id| active_ids.contains(id))
-                        .or_else(|| self.selected_sessions.iter().next().copied())
-                        .or_else(|| snapshots.first().map(|(s, _)| s.session_id));
-                    self.pull_target_session = cur_target;
-
-                    ui.horizontal(|ui| {
-                        ui.label("대상 PC:");
-                        egui::ComboBox::from_id_salt("pull_target_combo")
-                            .selected_text(
-                                cur_target
-                                    .and_then(|id| {
-                                        snapshots
-                                            .iter()
-                                            .find(|(s, _)| s.session_id == id)
-                                            .map(|(s, _)| s.display_name.clone())
-                                    })
-                                    .unwrap_or_else(|| "없음".into()),
-                            )
-                            .show_ui(ui, |ui| {
-                                for (s, _) in &snapshots {
-                                    ui.selectable_value(
-                                        &mut self.pull_target_session,
-                                        Some(s.session_id),
-                                        &s.display_name,
-                                    );
-                                }
-                            });
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("원격 폴더:");
-                        ui.text_edit_singleline(&mut self.pull_remote_dir);
-                        if ui.button("📂 탐색").clicked() {
-                            if let Some(sid) = self.pull_target_session {
-                                let reg = self.registry.clone();
-                                let p = self.pull_remote_dir.clone();
-                                self.rt.spawn(async move {
-                                    reg.request_list_dir(sid, p);
-                                });
-                            }
-                        }
-                    });
-
-                    if let Some(listing) = self.registry.latest_dir() {
-                        if let Some(err) = &listing.error {
-                            ui.colored_label(egui::Color32::LIGHT_RED, format!("오류: {err}"));
-                        } else {
-                            ui.small(format!("경로: {}", listing.path));
-                            egui::ScrollArea::vertical()
-                                .id_salt("remote_dir_scroll")
-                                .max_height(130.0)
-                                .show(ui, |ui| {
-                                    for entry in &listing.entries {
-                                        ui.horizontal(|ui| {
-                                            if entry.is_dir {
-                                                if ui
-                                                    .small_button(format!("📁 {}", entry.name))
-                                                    .clicked()
-                                                {
-                                                    let next = PathBuf::from(&listing.path)
-                                                        .join(&entry.name)
-                                                        .to_string_lossy()
-                                                        .to_string();
-                                                    self.pull_remote_dir = next.clone();
-                                                    let reg = self.registry.clone();
-                                                    let sid = listing.session_id;
-                                                    self.rt.spawn(async move {
-                                                        reg.request_list_dir(sid, next);
-                                                    });
-                                                }
-                                            } else {
-                                                ui.label(format!(
-                                                    "📄 {} ({:.1} KB)",
-                                                    entry.name,
-                                                    entry.size_bytes as f64 / 1024.0
-                                                ));
-                                                if ui.small_button("⬇ 받기").clicked() {
-                                                    let full = PathBuf::from(&listing.path)
-                                                        .join(&entry.name)
-                                                        .to_string_lossy()
-                                                        .to_string();
-                                                    let reg = self.registry.clone();
-                                                    let sid = listing.session_id;
-                                                    self.rt.spawn(async move {
-                                                        reg.request_pull_file(sid, full);
-                                                    });
-                                                }
-                                            }
+                            ui.horizontal(|ui| {
+                                ui.label("대상 PC:");
+                                egui::ComboBox::from_id_salt("pull_target_combo")
+                                    .selected_text(
+                                        cur_target
+                                            .and_then(|id| {
+                                                snapshots
+                                                    .iter()
+                                                    .find(|(s, _)| s.session_id == id)
+                                                    .map(|(s, _)| s.display_name.clone())
+                                            })
+                                            .unwrap_or_else(|| "접속된 PC 없음".into()),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for (s, _) in &snapshots {
+                                            ui.selectable_value(
+                                                &mut self.pull_target_session,
+                                                Some(s.session_id),
+                                                &s.display_name,
+                                            );
+                                        }
+                                    });
+                                if ui.button("📂 바탕화면\\다운로드 보기").clicked() {
+                                    if let Some(sid) = self.pull_target_session {
+                                        self.pull_remote_dir.clear();
+                                        let reg = self.registry.clone();
+                                        self.rt.spawn(async move {
+                                            reg.request_list_dir(sid, String::new());
                                         });
                                     }
-                                });
+                                }
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.pull_remote_dir)
+                                        .hint_text("다른 폴더 경로 (비우면 바탕화면\\다운로드)")
+                                        .desired_width(340.0),
+                                );
+                                if ui.button("열기").clicked() {
+                                    if let Some(sid) = self.pull_target_session {
+                                        let reg = self.registry.clone();
+                                        let p = self.pull_remote_dir.clone();
+                                        self.rt.spawn(async move {
+                                            reg.request_list_dir(sid, p);
+                                        });
+                                    }
+                                }
+                            });
+
+                            if let Some(listing) = self.registry.latest_dir() {
+                                if let Some(err) = &listing.error {
+                                    ui.colored_label(
+                                        egui::Color32::LIGHT_RED,
+                                        format!("폴더 열기 오류: {err}"),
+                                    );
+                                } else {
+                                    ui.small(format!("현재 위치: {}", listing.path));
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("remote_dir_scroll")
+                                        .max_height(150.0)
+                                        .show(ui, |ui| {
+                                            if listing.entries.is_empty() {
+                                                ui.small("(폴더가 비어 있습니다)");
+                                            }
+                                            for entry in &listing.entries {
+                                                ui.horizontal(|ui| {
+                                                    if entry.is_dir {
+                                                        if ui
+                                                            .small_button(format!(
+                                                                "📁 {}",
+                                                                entry.name
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            let next = PathBuf::from(&listing.path)
+                                                                .join(&entry.name)
+                                                                .to_string_lossy()
+                                                                .to_string();
+                                                            self.pull_remote_dir = next.clone();
+                                                            let reg = self.registry.clone();
+                                                            let sid = listing.session_id;
+                                                            self.rt.spawn(async move {
+                                                                reg.request_list_dir(sid, next);
+                                                            });
+                                                        }
+                                                    } else {
+                                                        ui.label(format!(
+                                                            "📄 {} ({:.1} KB)",
+                                                            entry.name,
+                                                            entry.size_bytes as f64 / 1024.0
+                                                        ));
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if ui
+                                                                    .small_button("⬇ 받기")
+                                                                    .clicked()
+                                                                {
+                                                                    let full =
+                                                                        PathBuf::from(&listing.path)
+                                                                            .join(&entry.name)
+                                                                            .to_string_lossy()
+                                                                            .to_string();
+                                                                    let reg = self.registry.clone();
+                                                                    let sid = listing.session_id;
+                                                                    self.rt.spawn(async move {
+                                                                        reg.request_pull_file(
+                                                                            sid, full,
+                                                                        );
+                                                                    });
+                                                                }
+                                                            },
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                        });
+                                }
+                            }
+                            ui.add_space(4.0);
+                            if ui.small_button("📂 받은 파일 폴더 열기").clicked() {
+                                let rx_dir = self.registry.receive_root();
+                                let _ = std::fs::create_dir_all(&rx_dir);
+                                let _ = std::process::Command::new("explorer.exe")
+                                    .arg(rx_dir)
+                                    .spawn();
+                            }
+                        }
+                        FileTab::Update => {
+                            ui.small(
+                                "선택한 PC의 remotet-client.exe를 교체 후 자동 재실행합니다.\n최초 페어링·연결 정보(client_config.json)는 그대로 유지됩니다.",
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("📂 업데이트 exe 선택...").clicked() {
+                                    if let Some(p) = file_dialog::pick_local_file(true) {
+                                        self.update_exe_path = p.to_string_lossy().to_string();
+                                    }
+                                }
+                                let exe_name = PathBuf::from(&self.update_exe_path)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("선택된 exe 없음")
+                                    .to_string();
+                                ui.strong(exe_name);
+                            });
+                            ui.add_space(8.0);
+                            let can_update =
+                                !self.update_exe_path.trim().is_empty() && target_count > 0;
+                            let btn_text = if target_count == 0 {
+                                "그리드에서 업데이트할 PC를 먼저 선택하세요".to_string()
+                            } else {
+                                format!("🔄 선택된 PC {target_count}대 원격 자동 업데이트")
+                            };
+                            if ui
+                                .add_enabled(
+                                    can_update,
+                                    egui::Button::new(egui::RichText::new(btn_text).strong())
+                                        .min_size(egui::vec2(ui.available_width(), 32.0)),
+                                )
+                                .clicked()
+                            {
+                                let local = PathBuf::from(self.update_exe_path.trim());
+                                let is_exe = local
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                                if !is_exe || !local.exists() {
+                                    self.logs.push(format!(
+                                        "원격 업데이트 취소: 유효한 .exe 파일이 아닙니다 ({})",
+                                        local.display()
+                                    ));
+                                } else {
+                                    let ids: Vec<u64> =
+                                        self.selected_sessions.iter().copied().collect();
+                                    let reg = self.registry.clone();
+                                    self.rt.spawn(async move {
+                                        reg.push_file_to_sessions(
+                                            ids,
+                                            local,
+                                            String::new(),
+                                            false,
+                                            true,
+                                        );
+                                    });
+                                }
+                            }
                         }
                     }
 
-                    ui.horizontal(|ui| {
-                        ui.label("직접 경로 받기:");
-                        ui.text_edit_singleline(&mut self.pull_remote_file);
-                        if ui.button("⬇ 받기").clicked() && !self.pull_remote_file.trim().is_empty()
-                        {
-                            if let Some(sid) = self.pull_target_session {
-                                let reg = self.registry.clone();
-                                let full = self.pull_remote_file.trim().to_string();
-                                self.rt.spawn(async move {
-                                    reg.request_pull_file(sid, full);
-                                });
-                            }
-                        }
-                    });
-
-                    ui.separator();
-                    ui.heading("전송 현황");
-                    egui::ScrollArea::vertical()
-                        .id_salt("transfers_scroll")
-                        .max_height(120.0)
-                        .show(ui, |ui| {
-                            let transfers = self.registry.list_transfers();
-                            if transfers.is_empty() {
-                                ui.small("진행 중이거나 최근 완료된 파일 전송이 없습니다.");
-                            }
-                            for t in transfers.iter().rev() {
-                                let dir_tag = if t.is_upload { "📤" } else { "📥" };
-                                let frac = if t.total_bytes > 0 {
-                                    (t.bytes_done as f32 / t.total_bytes as f32).clamp(0.0, 1.0)
-                                } else {
-                                    0.0
-                                };
-                                ui.horizontal(|ui| {
+                    // Compact progress section (only shown when transfers exist)
+                    let transfers = self.registry.list_transfers();
+                    if !transfers.is_empty() {
+                        ui.separator();
+                        ui.small("전송 현황");
+                        egui::ScrollArea::vertical()
+                            .id_salt("transfers_scroll")
+                            .max_height(100.0)
+                            .show(ui, |ui| {
+                                for t in transfers.iter().rev().take(6) {
+                                    let dir_tag = if t.is_upload { "📤" } else { "📥" };
+                                    let frac = if t.total_bytes > 0 {
+                                        (t.bytes_done as f32 / t.total_bytes as f32).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
                                     ui.label(format!(
-                                        "{dir_tag} [{}] {} - {}",
+                                        "{dir_tag} [{}] {} — {}",
                                         t.display_name, t.file_name, t.status
                                     ));
-                                });
-                                ui.add(egui::ProgressBar::new(frac).text(format!(
-                                    "{:.1} / {:.1} KB",
-                                    t.bytes_done as f64 / 1024.0,
-                                    t.total_bytes as f64 / 1024.0
-                                )));
-                            }
-                        });
+                                    ui.add(egui::ProgressBar::new(frac).text(format!(
+                                        "{:.1} / {:.1} KB",
+                                        t.bytes_done as f64 / 1024.0,
+                                        t.total_bytes as f64 / 1024.0
+                                    )));
+                                }
+                            });
+                    }
                 });
             self.show_file_window = open;
         }

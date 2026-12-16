@@ -890,9 +890,18 @@ async fn send_file_result(
 
 fn default_receive_dir() -> PathBuf {
     let base = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base)
-        .join("Downloads")
-        .join("RemoteT_Received")
+    let desktop = PathBuf::from(&base).join("Desktop");
+    let target_desktop = if desktop.exists() {
+        desktop
+    } else {
+        let onedrive_desktop = PathBuf::from(&base).join("OneDrive").join("Desktop");
+        if onedrive_desktop.exists() {
+            onedrive_desktop
+        } else {
+            desktop
+        }
+    };
+    target_desktop.join("다운로드")
 }
 
 fn cleanup_update_artifacts() {
