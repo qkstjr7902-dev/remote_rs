@@ -41,6 +41,12 @@ pub fn pick_local_file(exe_only: bool) -> Option<PathBuf> {
     extern "system" {
         fn GetOpenFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
     }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> isize;
+    }
+
+    let owner_hwnd = unsafe { GetForegroundWindow() };
 
     let filter: Vec<u16> = if exe_only {
         "실행 파일 (*.exe)\0*.exe\0모든 파일 (*.*)\0*.*\0\0"
@@ -58,7 +64,7 @@ pub fn pick_local_file(exe_only: bool) -> Option<PathBuf> {
     let mut file_buf = vec![0u16; 1024];
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: 0,
+        hwndOwner: owner_hwnd,
         hInstance: 0,
         lpstrFilter: filter.as_ptr(),
         lpstrCustomFilter: ptr::null_mut(),

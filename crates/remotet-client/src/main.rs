@@ -379,6 +379,7 @@ async fn run_session(cfg: &mut ClientConfig, pair_code: &mut Option<String>) -> 
                                 Ok(v) => v,
                                 Err(e) => break 'session Err(format!("DPAPI protect failed: {e}")),
                             };
+                            cfg.configured = true;
                             cfg.encrypted_token_hex = Some(enc);
                             cfg.pinned_cert_sha256 = Some(cert_sha256);
                             save_config(cfg);
@@ -848,14 +849,19 @@ async fn handle_file_message(
         FileMessage::ListDirRequest { req_id, path } => {
             let tx = high_tx.clone();
             tokio::spawn(async move {
-                let target = if path.trim().is_empty() {
+                let is_default = path.trim().is_empty();
+                let target = if is_default {
                     default_receive_dir()
                 } else {
                     PathBuf::from(&path)
                 };
                 let display_path = target.to_string_lossy().to_string();
                 let (entries, error) =
-                    tokio::task::spawn_blocking(move || match fs::read_dir(&target) {
+                    tokio::task::spawn_blocking(move || {
+                        if is_default {
+                            let _ = fs::create_dir_all(&target);
+                        }
+                        match fs::read_dir(&target) {
                         Ok(rd) => {
                             let mut list = Vec::new();
                             for entry in rd.flatten().take(200) {
@@ -873,6 +879,7 @@ async fn handle_file_message(
                             (list, None)
                         }
                         Err(e) => (Vec::new(), Some(e.to_string())),
+                        }
                     })
                     .await
                     .unwrap_or_else(|e| (Vec::new(), Some(e.to_string())));
@@ -951,6 +958,7 @@ fn trigger_self_update(new_exe: &Path) -> Result<(), String> {
 
     let script = format!(
         "@echo off\r\n\
+         chcp 65001 > nul\r\n\
          setlocal\r\n\
          set \"CUR={cur}\"\r\n\
          set \"NEW={new}\"\r\n\

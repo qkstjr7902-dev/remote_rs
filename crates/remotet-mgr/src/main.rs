@@ -1088,7 +1088,20 @@ impl eframe::App for RemoteTMgrApp {
                                         format!("폴더 열기 오류: {err}"),
                                     );
                                 } else {
-                                    ui.small(format!("현재 위치: {}", listing.path));
+                                    ui.horizontal(|ui| {
+                                        if let Some(parent) = PathBuf::from(&listing.path).parent() {
+                                            if ui.small_button("⬆ 상위 폴더").clicked() {
+                                                let up = parent.to_string_lossy().to_string();
+                                                self.pull_remote_dir = up.clone();
+                                                let reg = self.registry.clone();
+                                                let sid = listing.session_id;
+                                                self.rt.spawn(async move {
+                                                    reg.request_list_dir(sid, up);
+                                                });
+                                            }
+                                        }
+                                        ui.small(format!("현재 위치: {}", listing.path));
+                                    });
                                     egui::ScrollArea::vertical()
                                         .id_salt("remote_dir_scroll")
                                         .max_height(150.0)
