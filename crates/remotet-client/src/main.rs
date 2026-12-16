@@ -643,10 +643,32 @@ async fn handle_file_message(
                 }
             }
             let target_dir = if is_self_update {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                    .unwrap_or_else(|| PathBuf::from("."))
+                // Stage self-update in %TEMP%\remotet_update so Defender/folder locks on exe_dir
+                // do not block the download, while pre-checking write access to exe_dir.
+                if let Ok(exe_path) = std::env::current_exe() {
+                    if let Some(exe_dir) = exe_path.parent() {
+                        let probe = exe_dir.join(".remotet_write_probe.tmp");
+                        match fs::write(&probe, b"ok") {
+                            Ok(()) => {
+                                let _ = fs::remove_file(&probe);
+                            }
+                            Err(e) => {
+                                send_file_result(
+                                    transfer_id,
+                                    false,
+                                    format!(
+                                        "업데이트 폴더({}) 쓰기 권한 없음 ({e}) — 일반 폴더로 옮기거나 관리자 권한으로 실행하세요",
+                                        exe_dir.display()
+                                    ),
+                                    high_tx,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                }
+                std::env::temp_dir().join("remotet_update")
             } else if dest_dir.trim().is_empty() {
                 default_receive_dir()
             } else {
@@ -911,11 +933,14 @@ fn cleanup_update_artifacts() {
             let _ = fs::remove_file(dir.join(".remotet_updater.cmd"));
         }
     }
+    let tmp_dir = std::env::temp_dir().join("remotet_update");
+    let _ = fs::remove_file(tmp_dir.join("remotet-client.new.exe"));
+    let _ = fs::remove_file(tmp_dir.join(".remotet_updater.cmd"));
 }
 
-/// Writes a hidden retry-safe updater script next to `remotet-client.exe`:
-/// 1. Waits for the current PID to release its file lock (up to 15 retries x 300ms).
-/// 2. Backs up old exe -> `.bak`, moves new exe into place (rollback on failure).
+/// Writes a hidden retry-safe updater script in `%TEMP%\remotet_update`:
+/// 1. Waits for the current PID to release its file lock (up to 20 retries x 300ms).
+/// 2. Backs up old exe -> `.bak`, copies/moves new exe into place (rollback on failure).
 /// 3. Keeps `client_config.json` (DPAPI token + TLS cert pin + manager IP) 100% untouched.
 /// 4. Relaunches the updated exe with `--post-update` and no console flash (`CREATE_NO_WINDOW`).
 fn trigger_self_update(new_exe: &Path) -> Result<(), String> {
@@ -924,7 +949,9 @@ fn trigger_self_update(new_exe: &Path) -> Result<(), String> {
         .parent()
         .ok_or_else(|| "cannot resolve exe parent dir".to_string())?;
     let bak_exe = dir.join("remotet-client.exe.bak");
-    let script_path = dir.join(".remotet_updater.cmd");
+    let script_dir = std::env::temp_dir().join("remotet_update");
+    let _ = fs::create_dir_all(&script_dir);
+    let script_path = script_dir.join(".remotet_updater.cmd");
 
     let script = format!(
         "@echo off\r\n\
@@ -942,12 +969,13 @@ fn trigger_self_update(new_exe: &Path) -> Result<(), String> {
            if %TRIES% LSS 20 goto wait_swap\r\n\
            exit /b 1\r\n\
          )\r\n\
-         move /Y \"%NEW%\" \"%CUR%\" > nul 2>&1\r\n\
+         copy /Y \"%NEW%\" \"%CUR%\" > nul 2>&1\r\n\
          if errorlevel 1 (\r\n\
            move /Y \"%BAK%\" \"%CUR%\" > nul 2>&1\r\n\
            start \"\" \"%CUR%\" --post-update\r\n\
            exit /b 1\r\n\
          )\r\n\
+         del /F /Q \"%NEW%\" > nul 2>&1\r\n\
          start \"\" \"%CUR%\" --post-update\r\n\
          del /F /Q \"%~f0\" > nul 2>&1\r\n",
         cur = cur_exe.display(),

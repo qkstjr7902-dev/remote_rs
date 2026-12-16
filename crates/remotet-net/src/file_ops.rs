@@ -102,11 +102,37 @@ impl StreamingFileReceiver {
                 self.expected_sha256
             ));
         }
-        if self.final_path.exists() {
-            let _ = fs::remove_file(&self.final_path);
+        // On Windows, Defender/indexers often briefly lock a freshly closed `.exe`/`.part` file
+        // with ERROR_ACCESS_DENIED (os error 5) or ERROR_SHARING_VIOLATION (os error 32).
+        // Retry remove+rename up to 10 times with short backoff, then fall back to copy+remove.
+        let mut last_err = None;
+        for attempt in 0..10 {
+            if self.final_path.exists() {
+                let _ = fs::remove_file(&self.final_path);
+            }
+            match fs::rename(&self.tmp_path, &self.final_path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 9 {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
+                }
+            }
         }
-        fs::rename(&self.tmp_path, &self.final_path)
-            .map_err(|e| format!("atomic rename failed: {e}"))?;
+        if let Some(rename_err) = last_err {
+            // Fallback: copy across/in-place if rename remained blocked
+            if let Err(copy_err) = fs::copy(&self.tmp_path, &self.final_path) {
+                let _ = fs::remove_file(&self.tmp_path);
+                return Err(format!(
+                    "atomic rename failed: {rename_err} (copy fallback failed: {copy_err})"
+                ));
+            }
+            let _ = fs::remove_file(&self.tmp_path);
+        }
         Ok(self.final_path.clone())
     }
 }
