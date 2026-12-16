@@ -84,7 +84,7 @@ fn save_config(cfg: &ClientConfig) {
     }
 }
 
-fn load_config() -> (ClientConfig, Option<String>, bool) {
+fn load_config() -> (ClientConfig, Option<String>, bool, bool) {
     let cfg_path = config_path();
     let mut cfg = fs::read_to_string(&cfg_path)
         .ok()
@@ -95,14 +95,20 @@ fn load_config() -> (ClientConfig, Option<String>, bool) {
             def
         });
 
-    // CLI overrides: --manager host:port --name PC01 --group "그룹 A" --pair 482-917 --cert-fp SHA256 --setup
+    // CLI overrides: --manager host:port --name PC01 --group "그룹 A" --pair 482-917 --cert-fp SHA256 --setup --post-update
     let args: Vec<String> = std::env::args().collect();
     let mut pair_code: Option<String> = None;
     let mut force_setup = false;
+    let mut post_update = false;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--setup" {
             force_setup = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--post-update" {
+            post_update = true;
             i += 1;
             continue;
         }
@@ -124,7 +130,7 @@ fn load_config() -> (ClientConfig, Option<String>, bool) {
         }
     }
     cfg.manager_addr = remotet_net::netinfo::normalize_manager_addr(&cfg.manager_addr, 65333);
-    (cfg, pair_code, force_setup)
+    (cfg, pair_code, force_setup, post_update)
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 1)]
@@ -132,15 +138,32 @@ async fn main() {
     sysinfo::enable_dpi_awareness();
     sysinfo::lower_process_priority();
     tracing_subscriber::fmt().with_env_filter("info").init();
-    let (mut cfg, mut pair_code, mut force_setup) = load_config();
+    let (mut cfg, mut pair_code, mut force_setup, post_update) = load_config();
 
-    let _instance_guard = match setup_gui::acquire_single_instance_or_prompt() {
-        Ok(guard) => Some(guard),
-        Err(true) => {
-            force_setup = true;
-            None
+    // Clean up any leftover `.bak` or `.updater.cmd` from a previous self-update.
+    cleanup_update_artifacts();
+
+    // After self-update restart, wait briefly for the previous process mutex to release
+    // so we never show the duplicate-instance popup.
+    let _instance_guard = if post_update {
+        let mut acquired = None;
+        for _ in 0..20 {
+            if let Ok(g) = setup_gui::acquire_single_instance_or_prompt_silent() {
+                acquired = Some(g);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
         }
-        Err(false) => return,
+        acquired
+    } else {
+        match setup_gui::acquire_single_instance_or_prompt() {
+            Ok(guard) => Some(guard),
+            Err(true) => {
+                force_setup = true;
+                None
+            }
+            Err(false) => return,
+        }
     };
 
     if force_setup || (pair_code.is_none() && cfg.encrypted_token_hex.is_none()) {
@@ -674,14 +697,31 @@ async fn handle_file_message(
                 match rx.finish(&sha256_hex) {
                     Ok(saved_path) => {
                         if self_update {
+                            // Sanity-check that the downloaded binary is a valid Windows PE ("MZ").
+                            let is_pe = fs::read(&saved_path)
+                                .ok()
+                                .is_some_and(|b| b.len() >= 64 && &b[..2] == b"MZ");
+                            if !is_pe {
+                                let _ = fs::remove_file(&saved_path);
+                                send_file_result(
+                                    transfer_id,
+                                    false,
+                                    "업데이트 파일이 유효한 Windows 실행파일(MZ)이 아닙니다".into(),
+                                    high_tx,
+                                )
+                                .await;
+                                return;
+                            }
                             send_file_result(
                                 transfer_id,
                                 true,
-                                "SHA-256 검증 완료, 자가 업데이트 재시작 중".into(),
+                                "SHA-256 + PE 검증 완료, 종료 후 자동 재실행 (연결 정보 유지)"
+                                    .into(),
                                 high_tx,
                             )
                             .await;
-                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            // Give the writer task time to flush TransferResult before exiting.
+                            tokio::time::sleep(Duration::from_millis(350)).await;
                             if let Err(e) = trigger_self_update(&saved_path) {
                                 warn!("Self-update launch failed: {e}");
                             } else {
@@ -855,17 +895,66 @@ fn default_receive_dir() -> PathBuf {
         .join("RemoteT_Received")
 }
 
+fn cleanup_update_artifacts() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let _ = fs::remove_file(dir.join("remotet-client.exe.bak"));
+            let _ = fs::remove_file(dir.join(".remotet_updater.cmd"));
+        }
+    }
+}
+
+/// Writes a hidden retry-safe updater script next to `remotet-client.exe`:
+/// 1. Waits for the current PID to release its file lock (up to 15 retries x 300ms).
+/// 2. Backs up old exe -> `.bak`, moves new exe into place (rollback on failure).
+/// 3. Keeps `client_config.json` (DPAPI token + TLS cert pin + manager IP) 100% untouched.
+/// 4. Relaunches the updated exe with `--post-update` and no console flash (`CREATE_NO_WINDOW`).
 fn trigger_self_update(new_exe: &Path) -> Result<(), String> {
     let cur_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let dir = cur_exe
+        .parent()
+        .ok_or_else(|| "cannot resolve exe parent dir".to_string())?;
+    let bak_exe = dir.join("remotet-client.exe.bak");
+    let script_path = dir.join(".remotet_updater.cmd");
+
     let script = format!(
-        "ping 127.0.0.1 -n 2 > nul & move /Y \"{}\" \"{}\" & start \"\" \"{}\"",
-        new_exe.display(),
-        cur_exe.display(),
-        cur_exe.display()
+        "@echo off\r\n\
+         setlocal\r\n\
+         set \"CUR={cur}\"\r\n\
+         set \"NEW={new}\"\r\n\
+         set \"BAK={bak}\"\r\n\
+         set /a TRIES=0\r\n\
+         :wait_swap\r\n\
+         set /a TRIES+=1\r\n\
+         ping 127.0.0.1 -n 1 -w 300 > nul\r\n\
+         if exist \"%BAK%\" del /F /Q \"%BAK%\" > nul 2>&1\r\n\
+         move /Y \"%CUR%\" \"%BAK%\" > nul 2>&1\r\n\
+         if errorlevel 1 (\r\n\
+           if %TRIES% LSS 20 goto wait_swap\r\n\
+           exit /b 1\r\n\
+         )\r\n\
+         move /Y \"%NEW%\" \"%CUR%\" > nul 2>&1\r\n\
+         if errorlevel 1 (\r\n\
+           move /Y \"%BAK%\" \"%CUR%\" > nul 2>&1\r\n\
+           start \"\" \"%CUR%\" --post-update\r\n\
+           exit /b 1\r\n\
+         )\r\n\
+         start \"\" \"%CUR%\" --post-update\r\n\
+         del /F /Q \"%~f0\" > nul 2>&1\r\n",
+        cur = cur_exe.display(),
+        new = new_exe.display(),
+        bak = bak_exe.display(),
     );
-    std::process::Command::new("cmd")
-        .args(["/C", &script])
-        .spawn()
-        .map_err(|e| format!("spawn updater: {e}"))?;
+    fs::write(&script_path, script).map_err(|e| format!("write updater script: {e}"))?;
+
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.args(["/C", &script_path.to_string_lossy()]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn().map_err(|e| format!("spawn updater: {e}"))?;
     Ok(())
 }

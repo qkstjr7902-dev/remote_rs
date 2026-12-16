@@ -168,6 +168,13 @@ impl RemoteTMgrApp {
             });
         }
 
+        let default_client_exe = exe_dir.join("remotet-client.exe");
+        let initial_push_path = if default_client_exe.exists() {
+            default_client_exe.to_string_lossy().to_string()
+        } else {
+            String::new()
+        };
+
         Self {
             rt,
             registry,
@@ -200,7 +207,7 @@ impl RemoteTMgrApp {
             multi_control_mirror: false,
             clipboard_draft: String::new(),
             show_file_window: false,
-            push_local_path: String::new(),
+            push_local_path: initial_push_path,
             push_dest_dir: String::new(),
             push_run_after: false,
             pull_target_session: None,
@@ -1063,16 +1070,35 @@ impl eframe::App for RemoteTMgrApp {
                         }
                         if ui
                             .button(format!("🔄 선택 PC 원격 업데이트 ({target_count}대)"))
+                            .on_hover_text("새 remotet-client.exe를 SHA-256 검증 후 교체·재실행합니다. 최초 페어링/연결 정보(client_config.json)는 그대로 유지됩니다.")
                             .clicked()
                             && !self.push_local_path.trim().is_empty()
                             && target_count > 0
                         {
-                            let ids: Vec<u64> = self.selected_sessions.iter().copied().collect();
                             let local = PathBuf::from(self.push_local_path.trim());
-                            let reg = self.registry.clone();
-                            self.rt.spawn(async move {
-                                reg.push_file_to_sessions(ids, local, String::new(), false, true);
-                            });
+                            let is_exe = local
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                            if !is_exe || !local.exists() {
+                                self.logs.push(format!(
+                                    "원격 업데이트 취소: 유효한 .exe 파일이 아닙니다 ({})",
+                                    local.display()
+                                ));
+                            } else {
+                                let ids: Vec<u64> =
+                                    self.selected_sessions.iter().copied().collect();
+                                let reg = self.registry.clone();
+                                self.rt.spawn(async move {
+                                    reg.push_file_to_sessions(
+                                        ids,
+                                        local,
+                                        String::new(),
+                                        false,
+                                        true,
+                                    );
+                                });
+                            }
                         }
                     });
 

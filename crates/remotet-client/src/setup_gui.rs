@@ -56,6 +56,17 @@ pub fn show_error_box(title: &str, message: &str) {
 #[cfg(not(windows))]
 pub fn show_error_box(_title: &str, _message: &str) {}
 
+/// Silent single-instance mutex check used right after `--post-update` restart.
+#[cfg(windows)]
+pub fn acquire_single_instance_or_prompt_silent() -> Result<SingleInstanceGuard, ()> {
+    win32_dlg::acquire_silent()
+}
+
+#[cfg(not(windows))]
+pub fn acquire_single_instance_or_prompt_silent() -> Result<SingleInstanceGuard, ()> {
+    Ok(SingleInstanceGuard { _handle: 0 })
+}
+
 /// Checks if another `remotet-client.exe` is already running via a Windows named mutex.
 /// Returns `Ok(guard)` if this is the first instance, or `Err(user_wants_reconfigure)` if already running.
 #[cfg(windows)]
@@ -220,6 +231,19 @@ mod win32_dlg {
         let cap = to_wide(title);
         unsafe {
             MessageBoxW(0, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
+
+    pub fn acquire_silent() -> Result<super::SingleInstanceGuard, ()> {
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        let name = to_wide("Local\\RemoteTClientSingleton");
+        unsafe {
+            let handle = CreateMutexW(ptr::null_mut(), 0, name.as_ptr());
+            if handle != 0 && GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return Err(());
+            }
+            Ok(super::SingleInstanceGuard { _handle: handle })
         }
     }
 
