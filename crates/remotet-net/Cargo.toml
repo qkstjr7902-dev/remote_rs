@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 bytes.workspace = true
+igd-next.workspace = true
 rand.workspace = true
 rcgen.workspace = true
 remotet-proto = { path = "../remotet-proto" }

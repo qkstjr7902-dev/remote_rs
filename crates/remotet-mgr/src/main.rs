@@ -41,6 +41,7 @@ struct RemoteTMgrApp {
     cert_fp: String,
     lan_ip: String,
     public_ip: Arc<RwLock<Option<String>>>,
+    port_open_status: Arc<RwLock<Option<String>>>,
     listen_port: u16,
     show_pairing_window: bool,
     last_paired_ts: u64,
@@ -176,6 +177,7 @@ impl RemoteTMgrApp {
             cert_fp,
             lan_ip,
             public_ip,
+            port_open_status: Arc::new(RwLock::new(None)),
             listen_port,
             show_pairing_window: false,
             last_paired_ts,
@@ -497,6 +499,47 @@ impl eframe::App for RemoteTMgrApp {
                         ui.output_mut(|o| o.copied_text = ext.clone());
                         self.logs.push(format!("외부 접속 주소 복사: {ext}"));
                     }
+                }
+                if ui
+                    .small_button("🛡 방화벽/포트 열기")
+                    .on_hover_text("관리자 권한으로 Windows 방화벽 TCP 포트를 열고 공유기 UPnP 자동 포트포워딩을 시도합니다.")
+                    .clicked()
+                {
+                    let port = self.listen_port;
+                    match remotet_net::port_open::open_windows_firewall_uac(port) {
+                        Ok(()) => {
+                            self.logs.push(format!(
+                                "Windows 방화벽 TCP {port} 인바운드 허용 요청됨 (UAC 승인 시 즉시 적용)"
+                            ));
+                        }
+                        Err(e) => {
+                            self.logs.push(format!("방화벽 열기 실패: {e}"));
+                        }
+                    }
+                    let status_slot = self.port_open_status.clone();
+                    let reg = self.registry.clone();
+                    let lan = self.lan_ip.clone();
+                    *status_slot.write().expect("port status lock") =
+                        Some("UPnP 확인 중...".into());
+                    self.rt.spawn(async move {
+                        match remotet_net::port_open::try_upnp_port_forward(&lan, port).await {
+                            Ok(ext) => {
+                                *status_slot.write().expect("port status lock") =
+                                    Some(format!("UPnP 성공 ({ext})"));
+                                reg.emit_event(format!("공유기 UPnP 포트포워딩 성공: {ext}"));
+                            }
+                            Err(e) => {
+                                *status_slot.write().expect("port status lock") =
+                                    Some("방화벽 요청됨 (UPnP 미지원)".into());
+                                reg.emit_event(format!(
+                                    "공유기 UPnP 자동 등록 실패: {e} (외부 접속 시 공유기 수동 포트포워딩 또는 Tailscale 사용)"
+                                ));
+                            }
+                        }
+                    });
+                }
+                if let Some(st) = self.port_open_status.read().expect("port status lock").as_ref() {
+                    ui.small(st);
                 }
                 ui.separator();
 
