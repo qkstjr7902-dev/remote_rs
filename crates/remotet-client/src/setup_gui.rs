@@ -2,7 +2,6 @@
 /// Keeps `remotet-client.exe` tiny (~3 MB) and ~7 MB RAM during 24/7 operation.
 pub struct PairingDialogResult {
     pub manager_addr: String,
-    pub pairing_code: String,
     pub display_name: String,
     pub group_name: String,
     pub enable_autostart: bool,
@@ -136,7 +135,6 @@ mod win32_dlg {
     const COLOR_WINDOW: usize = 5;
 
     const ID_ADDR: isize = 101;
-    const ID_CODE: isize = 102;
     const ID_NAME: isize = 103;
     const ID_AUTO: isize = 105;
     const ID_OK: isize = 1;
@@ -259,7 +257,7 @@ mod win32_dlg {
             if handle != 0 && GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(handle);
                 let msg = to_wide(
-                    "RemoteT 클라이언트가 이미 백그라운드에서 실행 중입니다.\n\n페어링 설정 창을 다시 열까요?",
+                    "RemoteT 클라이언트가 이미 백그라운드에서 실행 중입니다.\n\n연결 설정 창을 다시 열까요?",
                 );
                 let cap = to_wide("RemoteT 클라이언트");
                 let ans = MessageBoxW(0, msg.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONINFORMATION);
@@ -297,15 +295,13 @@ mod win32_dlg {
                 let id = (wparam & 0xFFFF) as isize;
                 if id == ID_OK {
                     let addr = read_edit(hwnd, ID_ADDR);
-                    let code = read_edit(hwnd, ID_CODE);
                     let name = read_edit(hwnd, ID_NAME);
                     let hauto = GetDlgItem(hwnd, ID_AUTO as i32);
                     let checked = SendMessageW(hauto, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
-                    if !addr.is_empty() && !code.is_empty() {
+                    if !addr.is_empty() {
                         DIALOG_RESULT.with(|slot| {
                             *slot.borrow_mut() = Some(PairingDialogResult {
                                 manager_addr: addr,
-                                pairing_code: code,
                                 display_name: name,
                                 group_name: "기본".into(),
                                 enable_autostart: checked,
@@ -391,7 +387,7 @@ mod win32_dlg {
             };
             RegisterClassW(&wc);
 
-            let title = to_wide("RemoteT 클라이언트 최초 페어링");
+            let title = to_wide("RemoteT 클라이언트 연결 설정");
             let hwnd = CreateWindowExW(
                 0,
                 cls_name.as_ptr(),
@@ -400,7 +396,7 @@ mod win32_dlg {
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 390,
-                232,
+                198,
                 0,
                 0,
                 hinst,
@@ -414,11 +410,8 @@ mod win32_dlg {
             add_ctrl(hwnd, hinst, font, "STATIC", "매니저 주소 (IP:포트):", 0, 16, 18, 130, 20, 0);
             add_ctrl(hwnd, hinst, font, "EDIT", default_addr, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 152, 16, 205, 22, ID_ADDR);
 
-            add_ctrl(hwnd, hinst, font, "STATIC", "6자리 페어링 코드:", 0, 16, 52, 130, 20, 0);
-            add_ctrl(hwnd, hinst, font, "EDIT", "", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 152, 50, 205, 22, ID_CODE);
-
-            add_ctrl(hwnd, hinst, font, "STATIC", "PC 표시 이름:", 0, 16, 86, 130, 20, 0);
-            add_ctrl(hwnd, hinst, font, "EDIT", default_name, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 152, 84, 205, 22, ID_NAME);
+            add_ctrl(hwnd, hinst, font, "STATIC", "PC 표시 이름:", 0, 16, 52, 130, 20, 0);
+            add_ctrl(hwnd, hinst, font, "EDIT", default_name, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 152, 50, 205, 22, ID_NAME);
 
             let chk = add_ctrl(
                 hwnd,
@@ -428,15 +421,15 @@ mod win32_dlg {
                 "Windows 시작 시 자동 실행 등록",
                 WS_TABSTOP | BS_AUTOCHECKBOX,
                 16,
-                120,
+                86,
                 320,
                 22,
                 ID_AUTO,
             );
             SendMessageW(chk, BM_SETCHECK, BST_CHECKED, 0);
 
-            add_ctrl(hwnd, hinst, font, "BUTTON", "페어링 연결", WS_TABSTOP | BS_DEFPUSHBUTTON, 162, 154, 95, 28, ID_OK);
-            add_ctrl(hwnd, hinst, font, "BUTTON", "취소", WS_TABSTOP, 265, 154, 92, 28, ID_CANCEL);
+            add_ctrl(hwnd, hinst, font, "BUTTON", "연결 시작", WS_TABSTOP | BS_DEFPUSHBUTTON, 162, 120, 95, 28, ID_OK);
+            add_ctrl(hwnd, hinst, font, "BUTTON", "취소", WS_TABSTOP, 265, 120, 92, 28, ID_CANCEL);
 
             let mut msg = MSG {
                 hwnd: 0,

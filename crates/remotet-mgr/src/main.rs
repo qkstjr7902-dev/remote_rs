@@ -44,15 +44,11 @@ struct RemoteTMgrApp {
     rt: Arc<Runtime>,
     registry: SessionRegistry,
     devices: DeviceRegistryStore,
-    pairing: PairingManager,
     internal_sim_token: String,
-    cert_fp: String,
     lan_ip: String,
     public_ip: Arc<RwLock<Option<String>>>,
     port_open_status: Arc<RwLock<Option<String>>>,
     listen_port: u16,
-    show_pairing_window: bool,
-    last_paired_ts: u64,
     server_cancel: CancellationToken,
     sim_cancel: Option<CancellationToken>,
 
@@ -137,19 +133,13 @@ impl RemoteTMgrApp {
         logs.push(format!("TLS 1.3 활성 | 지문: {}...", &cert_fp[..16]));
 
         let devices = DeviceRegistryStore::load_or_create(&config_dir);
-        let last_paired_ts = devices
-            .list_devices()
-            .iter()
-            .map(|d| d.paired_at_ms)
-            .max()
-            .unwrap_or(0);
         let pairing = PairingManager::new();
         let internal_sim_token = generate_device_token();
         let auth_ctx = ManagerAuthContext {
             tls_acceptor,
-            cert_sha256: cert_fp.clone(),
+            cert_sha256: cert_fp,
             devices: devices.clone(),
-            pairing: pairing.clone(),
+            pairing,
             internal_sim_token: Some(internal_sim_token.clone()),
         };
 
@@ -187,15 +177,11 @@ impl RemoteTMgrApp {
             rt,
             registry,
             devices,
-            pairing,
             internal_sim_token,
-            cert_fp,
             lan_ip,
             public_ip,
             port_open_status: Arc::new(RwLock::new(None)),
             listen_port,
-            show_pairing_window: false,
-            last_paired_ts,
             server_cancel,
             sim_cancel: None,
             config_store,
@@ -456,17 +442,6 @@ impl eframe::App for RemoteTMgrApp {
         let online_device_ids: BTreeSet<String> =
             snapshots.iter().map(|(s, _)| s.device_id.clone()).collect();
         let paired_devices = self.devices.list_devices();
-        let max_paired_ts = paired_devices
-            .iter()
-            .map(|d| d.paired_at_ms)
-            .max()
-            .unwrap_or(0);
-        if max_paired_ts > self.last_paired_ts {
-            self.last_paired_ts = max_paired_ts;
-            if self.show_pairing_window {
-                self.show_pairing_window = false;
-            }
-        }
         let offline_devices: Vec<_> = paired_devices
             .iter()
             .filter(|d| !d.revoked && !online_device_ids.contains(&d.device_id))
@@ -558,14 +533,6 @@ impl eframe::App for RemoteTMgrApp {
                     ui.small(st);
                 }
                 ui.separator();
-
-                if ui.button("🔑 새 PC 페어링").clicked() {
-                    if self.pairing.current_code().is_none() {
-                        let code = self.pairing.issue_code(Duration::from_secs(600));
-                        self.logs.push(format!("페어링 코드 발급: {code} (10분 유효)"));
-                    }
-                    self.show_pairing_window = true;
-                }
 
                 if ui.button("📁 파일 전송/업데이트").clicked() {
                     self.show_file_window = !self.show_file_window;
@@ -981,67 +948,6 @@ impl eframe::App for RemoteTMgrApp {
 
         if let Some(id) = to_open {
             self.open_1to1(id);
-        }
-
-        if self.show_pairing_window {
-            let mut open = self.show_pairing_window;
-            egui::Window::new("🔑 새 PC 페어링 (1회 코드)")
-                .open(&mut open)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    if let Some((code, rem_secs)) = self.pairing.current_code() {
-                        ui.label("클라이언트 최초 실행 시 아래 6자리 코드를 입력하세요:");
-                        ui.add_space(6.0);
-                        ui.heading(
-                            egui::RichText::new(&code)
-                                .size(28.0)
-                                .strong()
-                                .color(egui::Color32::from_rgb(100, 210, 255)),
-                        );
-                        ui.label(format!("남은 시간: {:02}:{:02}", rem_secs / 60, rem_secs % 60));
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(format!("내부(LAN) 주소: {lan_endpoint}"));
-                            if ui.small_button("복사").clicked() {
-                                ui.output_mut(|o| o.copied_text = lan_endpoint.clone());
-                            }
-                        });
-                        if let Some(ext) = &ext_endpoint {
-                            ui.horizontal(|ui| {
-                                ui.label(format!("외부(공인) 주소: {ext}"));
-                                if ui.small_button("복사").clicked() {
-                                    ui.output_mut(|o| o.copied_text = ext.clone());
-                                }
-                            });
-                        }
-                        let cmd = format!(
-                            "remotet-client.exe --manager {lan_endpoint} --pair {code}"
-                        );
-                        ui.monospace(&cmd);
-                        ui.horizontal(|ui| {
-                            if ui.button("명령어 복사").clicked() {
-                                ui.output_mut(|o| o.copied_text = cmd.clone());
-                            }
-                            if ui.button("코드 재발급").clicked() {
-                                let next = self.pairing.issue_code(Duration::from_secs(600));
-                                self.logs.push(format!("페어링 코드 재발급: {next}"));
-                            }
-                            if ui.button("코드 폐기").clicked() {
-                                self.pairing.revoke_code();
-                                self.logs.push("페어링 코드 폐기됨");
-                            }
-                        });
-                    } else {
-                        ui.label("활성화된 페어링 코드가 없습니다.");
-                        if ui.button("새 코드 발급 (10분 유효)").clicked() {
-                            let code = self.pairing.issue_code(Duration::from_secs(600));
-                            self.logs.push(format!("페어링 코드 발급: {code} (10분 유효)"));
-                        }
-                    }
-                    ui.separator();
-                    ui.small(format!("서버 TLS 지문: {}...", &self.cert_fp[..24]));
-                });
-            self.show_pairing_window = open;
         }
 
         if self.show_file_window {

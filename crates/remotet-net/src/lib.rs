@@ -726,7 +726,6 @@ async fn handle_client_connection(
         issued_token_for_pair,
     ) = match first_pkt {
         Packet::Control(ControlMessage::PairRequest {
-            pairing_code,
             device_id,
             display_name,
             group_name,
@@ -735,26 +734,33 @@ async fn handle_client_connection(
             screen_height,
             ..
         }) => {
-            if !auth.pairing.verify_code(&pairing_code) {
-                send_auth_rejected(&mut stream, "invalid or expired pairing code").await;
-                registry.emit_event(format!("페어링 거부 (코드 불일치/만료): {peer_addr} ({display_name})"));
-                return Err(NetError::Io(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "invalid pairing code",
-                )));
+            if let Some(existing) = auth.devices.get_device(&device_id) {
+                if existing.revoked {
+                    send_auth_rejected(&mut stream, "device revoked").await;
+                    registry.emit_event(format!("연결 거부 (차단된 PC): {peer_addr} ({display_name})"));
+                    return Err(NetError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "device revoked",
+                    )));
+                }
             }
+            let effective_group = auth
+                .devices
+                .get_device(&device_id)
+                .map(|d| d.group_name)
+                .unwrap_or(group_name);
             let new_token = generate_device_token();
             auth.devices.register_device(
                 device_id.clone(),
                 display_name.clone(),
-                group_name.clone(),
+                effective_group.clone(),
                 &new_token,
             );
-            registry.emit_event(format!("신규 PC 페어링 완료: [{display_name}] ({device_id})"));
+            registry.emit_event(format!("PC 자동 연결 등록: [{display_name}] ({device_id})"));
             (
                 device_id,
                 display_name,
-                group_name,
+                effective_group,
                 os_info,
                 screen_width,
                 screen_height,
@@ -779,12 +785,31 @@ async fn handle_client_connection(
 
             if !sim_ok {
                 if let Err(reason) = auth.devices.verify_token(&device_id, &auth_token) {
-                    send_auth_rejected(&mut stream, reason).await;
-                    registry.emit_event(format!("인증 거부 ({reason}): {peer_addr} [{display_name}]"));
-                    return Err(NetError::Io(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        reason,
-                    )));
+                    if reason.contains("revoked") {
+                        send_auth_rejected(&mut stream, reason).await;
+                        registry.emit_event(format!(
+                            "인증 거부 ({reason}): {peer_addr} [{display_name}]"
+                        ));
+                        return Err(NetError::Io(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            reason,
+                        )));
+                    }
+                    // Auto-register non-revoked PCs seamlessly without requiring a 6-digit code.
+                    let existing_group = auth
+                        .devices
+                        .get_device(&device_id)
+                        .map(|d| d.group_name)
+                        .unwrap_or_else(|| group_name.clone());
+                    auth.devices.register_device(
+                        device_id.clone(),
+                        display_name.clone(),
+                        existing_group,
+                        &auth_token,
+                    );
+                    registry.emit_event(format!(
+                        "PC 자동 재등록 완료: {peer_addr} [{display_name}]"
+                    ));
                 }
             }
             // Prefer manager-assigned group from paired_devices.json over client's default.

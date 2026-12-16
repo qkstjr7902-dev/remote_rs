@@ -44,6 +44,9 @@ static GLOBAL: MiMalloc = MiMalloc;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ClientConfig {
     manager_addr: String,
+    /// Set to `true` once the user saves the manager address so restarts connect automatically.
+    #[serde(default)]
+    configured: bool,
     /// Per-device 256-bit token encrypted locally with Windows DPAPI (hex).
     #[serde(default)]
     encrypted_token_hex: Option<String>,
@@ -60,6 +63,7 @@ impl Default for ClientConfig {
         let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "WIN-PC".into());
         Self {
             manager_addr: "127.0.0.1:65333".into(),
+            configured: false,
             encrypted_token_hex: None,
             pinned_cert_sha256: None,
             device_id: format!("rust-{host}"),
@@ -117,6 +121,7 @@ fn load_config() -> (ClientConfig, Option<String>, bool, bool) {
                 "--manager" => {
                     cfg.manager_addr =
                         remotet_net::netinfo::normalize_manager_addr(&args[i + 1], 65333);
+                    cfg.configured = true;
                 }
                 "--name" => cfg.display_name = args[i + 1].clone(),
                 "--group" => cfg.group_name = args[i + 1].clone(),
@@ -166,7 +171,8 @@ async fn main() {
         }
     };
 
-    if force_setup || (pair_code.is_none() && cfg.encrypted_token_hex.is_none()) {
+    let already_configured = cfg.configured || cfg.encrypted_token_hex.is_some();
+    if force_setup || !already_configured {
         if let Some(res) =
             setup_gui::show_pairing_dialog(&cfg.manager_addr, &cfg.display_name, &cfg.group_name)
         {
@@ -178,15 +184,17 @@ async fn main() {
             if !res.group_name.is_empty() {
                 cfg.group_name = res.group_name;
             }
-            pair_code = Some(res.pairing_code);
+            cfg.configured = true;
+            cfg.encrypted_token_hex = None;
+            cfg.pinned_cert_sha256 = None;
             save_config(&cfg);
             if let Err(e) = setup_gui::set_autostart(res.enable_autostart) {
                 warn!("Auto-start registration warning: {e}");
             } else {
                 info!("Windows auto-start set to {}", res.enable_autostart);
             }
-        } else if cfg.encrypted_token_hex.is_none() || force_setup {
-            info!("Pairing cancelled by user; exiting.");
+        } else if !already_configured || force_setup {
+            info!("Setup cancelled by user; exiting.");
             return;
         }
     }
@@ -200,24 +208,9 @@ async fn main() {
 
     let mut backoff_secs = 1u64;
     loop {
-        if pair_code.is_none() && cfg.encrypted_token_hex.is_none() {
-            if let Some(res) = setup_gui::show_pairing_dialog(
-                &cfg.manager_addr,
-                &cfg.display_name,
-                &cfg.group_name,
-            ) {
-                cfg.manager_addr =
-                    remotet_net::netinfo::normalize_manager_addr(&res.manager_addr, 65333);
-                if !res.display_name.is_empty() {
-                    cfg.display_name = res.display_name;
-                }
-                pair_code = Some(res.pairing_code);
-                save_config(&cfg);
-            } else {
-                return;
-            }
+        if cfg.encrypted_token_hex.is_none() && pair_code.is_none() {
+            pair_code = Some("AUTO".to_string());
         }
-        let was_pairing = pair_code.is_some();
         match run_session(&mut cfg, &mut pair_code).await {
             Ok(()) => {
                 info!("Session ended cleanly; reconnecting...");
@@ -225,19 +218,22 @@ async fn main() {
             }
             Err(e) => {
                 warn!("Connection error: {e}; retrying in {backoff_secs}s");
-                if was_pairing || e.contains("authentication rejected") {
+                if e.contains("device revoked") {
                     setup_gui::show_error_box(
-                        "RemoteT 연결/페어링 실패",
-                        &format!(
-                            "매니저({})에 연결하지 못했습니다.\n\n원인: {e}\n\n확인 사항:\n1. 매니저가 실행 중인지 확인\n2. 6자리 페어링 코드가 유효한지 확인\n3. 다른 PC라면 매니저 Windows 방화벽 TCP 65333 포트 허용 필요",
-                            cfg.manager_addr
-                        ),
+                        "RemoteT 연결 차단됨",
+                        "매니저에서 이 PC의 접속이 차단되었습니다.\n매니저에서 차단을 해제한 뒤 다시 실행해 주세요.",
                     );
+                    return;
+                }
+                if e.contains("authentication rejected")
+                    || e.contains("TLS 1.3 handshake failed")
+                    || e.contains("DPAPI decrypt failed")
+                {
+                    // Clear stale token/cert pin and auto-register on next retry without user prompt.
                     cfg.encrypted_token_hex = None;
-                    pair_code = None;
+                    cfg.pinned_cert_sha256 = None;
+                    pair_code = Some("AUTO".to_string());
                     save_config(&cfg);
-                    backoff_secs = 1;
-                    continue;
                 }
             }
         }
